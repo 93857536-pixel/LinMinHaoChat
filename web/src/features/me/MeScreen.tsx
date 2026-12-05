@@ -25,6 +25,7 @@ import {
   type MeUser,
   type RealnameStatus,
 } from '../api-ext';
+import CoinsCard from './CoinsCard';
 
 /* ---------------- 工具(模块级,避免重复创建) ---------------- */
 
@@ -384,6 +385,9 @@ export default function MeScreen() {
           </div>
         </div>
       )}
+
+      {/* 林币(虚拟货币):余额/转账/充值码兑换/充值下单(人工对账) */}
+      <CoinsCard />
 
       {/* 头像操作 */}
       <div className="mv-card">

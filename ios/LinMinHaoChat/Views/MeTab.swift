@@ -351,6 +351,18 @@ struct MeTab: View {
                     }
                 }
 
+                // 林币(虚拟货币):余额/好友转账/充值码兑换/充值下单(人工对账)
+                if appState.isLoggedIn {
+                    Section("林币") {
+                        NavigationLink {
+                            CoinsView()
+                                .environmentObject(appState)
+                        } label: {
+                            meRow("我的林币", icon: "yensign.circle.fill", tint: .orange)
+                        }
+                    }
+                }
+
                 Section("关于") {
                     LabeledContent("版本", value: appVersion)
                     LabeledContent("客户端", value: "原生 iOS(SwiftUI + CryptoKit)")

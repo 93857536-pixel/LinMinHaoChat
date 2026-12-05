@@ -205,6 +205,44 @@ export const pnsExt = {
     req<{ ok: true; token: string; sessionId: string; user: { id: number; handle: string | null; nickname: string | null } }>('/pns/phone-check', { body }),
 };
 
+/* ---------------- 林币(虚拟货币:余额/转账/兑换/充值单) ---------------- */
+
+export interface CoinTxn {
+  amount: number;
+  balance: number;
+  kind: string;
+  counterId: number | null;
+  note: string | null;
+  ts: number;
+}
+
+export const coinsExt = {
+  /** 我的余额 */
+  balance: (token: string) =>
+    req<{ ok: true; coins: number }>('/coins', { token }),
+  /** 林币流水(最近 100 条) */
+  transactions: (token: string) =>
+    req<{ ok: true; transactions: CoinTxn[] }>('/coins/transactions', { token }),
+  /** 林币转账(好友互转;原子双写,余额不足 402) */
+  transfer: (toUserId: number, amount: number, note: string | undefined, token: string) =>
+    req<{ ok: true; fromBalance: number; toBalance: number }>('/coins/transfer', {
+      body: { toUserId, amount, note },
+      token,
+    }),
+  /** 兑换充值码入账(管理员签发/外部对账到账后发放) */
+  redeem: (code: string, token: string) =>
+    req<{ ok: true; amount: number; balance: number }>('/coins/redeem', {
+      body: { code },
+      token,
+    }),
+  /** 充值下单(人工对账:生成订单号,线下付款后管理员确认到账;预留 channel 扩展官方商户 API) */
+  charge: (amount: number, channel: 'wechat' | 'alipay' | 'bank' | 'manual', token: string) =>
+    req<{ ok: true; order: { orderId: string; amount: number; channel: string; status: string; instruction: string } }>(
+      '/coins/charge',
+      { body: { amount, channel }, token }
+    ),
+};
+
 /* ---------------- 工具 ---------------- */
 
 /** 头像缓存(版本号 key),避免重复下载 */

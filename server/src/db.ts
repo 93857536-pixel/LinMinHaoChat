@@ -223,5 +223,41 @@ CREATE TABLE IF NOT EXISTS backup_files (
 );
 CREATE INDEX IF NOT EXISTS idx_backup_user ON backup_files(user_id);`);
   console.log('[db] ensured: backup_files');
+  // 林币(虚拟货币):余额 + 全量流水(审计) + 充值码
+  db.exec(`
+CREATE TABLE IF NOT EXISTS coin_ledger (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id),
+  amount     INTEGER NOT NULL,
+  balance    INTEGER NOT NULL,
+  kind       TEXT NOT NULL,
+  counter_id INTEGER,
+  note       TEXT,
+  ts         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coin_ledger_user ON coin_ledger(user_id, ts DESC);
+CREATE TABLE IF NOT EXISTS coin_codes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  code        TEXT NOT NULL UNIQUE,
+  amount      INTEGER NOT NULL,
+  created_by  TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  used_by     INTEGER,
+  used_at     INTEGER,
+  note        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_coin_codes_used ON coin_codes(used_by);`);
+  for (const def of [
+    'coins INTEGER NOT NULL DEFAULT 0',
+    'coins_updated_at INTEGER',
+  ]) {
+    const col = def.split(' ')[0];
+    if (!userCols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE users ADD COLUMN ${def}`);
+      console.log(`[db] migrated: users.${col}`);
+    }
+  }
+  console.log('[db] ensured: coin_ledger / coin_codes / users.coins');
 }
 migrate();

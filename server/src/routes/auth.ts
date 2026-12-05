@@ -89,6 +89,10 @@ authRouter.post('/register', async (req, res) => {
     );
     user = { id: Number(info.lastInsertRowid), banned: 0 };
     logger.info('user_registered', { id: user.id, type, handle: handleAuto, target: type === 'sms' ? maskPhone(norm) : maskEmail(norm) });
+    // 新账号赠送初始林币(100),走流水账保证审计可追溯
+    db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(100, now, user.id);
+    db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+      .run(user.id, 100, 100, 'welcome', null, '新注册赠送', now);
   }
   if (user.banned) return res.status(403).json({ error: 'banned' });
 

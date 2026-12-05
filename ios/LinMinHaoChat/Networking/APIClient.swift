@@ -656,6 +656,85 @@ enum AttachmentAPI {
 // 服务器成功但不返回 body 的响应
 struct Empty: Decodable {}
 
+// MARK: - 林币(虚拟货币;与 server/src/routes/coins.ts 逐字对齐)
+
+enum CoinsAPI {
+    struct BalanceResult: Decodable {
+        let ok: Bool
+        let coins: Int
+    }
+
+    struct Txn: Decodable {
+        let amount: Int
+        let balance: Int
+        let kind: String
+        let counterId: Int?
+        let note: String?
+        let ts: Int64
+    }
+
+    struct TxnsResult: Decodable {
+        let ok: Bool
+        let transactions: [Txn]
+    }
+
+    struct TransferResult: Decodable {
+        let ok: Bool
+        let fromBalance: Int
+        let toBalance: Int
+    }
+
+    struct RedeemResult: Decodable {
+        let ok: Bool
+        let amount: Int
+        let balance: Int
+    }
+
+    struct ChargeOrder: Decodable {
+        let orderId: String
+        let amount: Int
+        let channel: String
+        let status: String
+        let instruction: String
+    }
+    struct ChargeResult: Decodable {
+        let ok: Bool
+        let order: ChargeOrder
+    }
+
+    /// 我的余额(GET /coins)
+    static func balance(token: String) async throws -> Int {
+        let result: BalanceResult = try await APIClient.request("/coins", token: token)
+        return result.coins
+    }
+
+    /// 林币流水(最近 100 条)
+    static func transactions(token: String) async throws -> [Txn] {
+        let result: TxnsResult = try await APIClient.request("/coins/transactions", token: token)
+        return result.transactions
+    }
+
+    /// 林币转账(好友互转;余额不足 402,限流 429)
+    static func transfer(toUserId: Int, amount: Int, note: String?, token: String) async throws -> TransferResult {
+        var body: [String: Any] = ["toUserId": toUserId, "amount": amount]
+        if let note, !note.isEmpty { body["note"] = note }
+        let result: TransferResult = try await APIClient.request("/coins/transfer", body: body, token: token)
+        return result
+    }
+
+    /// 兑换充值码入账(code_used 409 / code_expired 410 / code_not_found 404)
+    static func redeem(code: String, token: String) async throws -> RedeemResult {
+        let result: RedeemResult = try await APIClient.request("/coins/redeem", body: ["code": code], token: token)
+        return result
+    }
+
+    /// 充值下单(人工对账:生成订单号,线下付款后管理员确认到账;预留 channel 扩展官方商户 API)
+    static func charge(amount: Int, channel: String, token: String) async throws -> ChargeResult {
+        let result: ChargeResult = try await APIClient.request("/coins/charge", body: ["amount": amount, "channel": channel], token: token)
+        return result
+    }
+}
+
 // MARK: - 用户头像(与 server/src/routes/avatars.ts 对齐)
 
 enum AvatarAPI {

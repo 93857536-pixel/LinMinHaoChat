@@ -104,6 +104,53 @@ export default function Admin() {
     await loadAll(state.token!);
   };
 
+  /* ---- 林币管理:发码 + 人工加币 + 充值码列表 ---- */
+  const [coinStats, setCoinStats] = useState<Record<string, any> | null>(null);
+  const [coinCodes, setCoinCodes] = useState<Record<string, any>[]>([]);
+  const [newCode, setNewCode] = useState('');
+  const [codeAmt, setCodeAmt] = useState('500');
+  const [codeChan, setCodeChan] = useState('wechat');
+  const [codeNote, setCodeNote] = useState('');
+  const [grantUid, setGrantUid] = useState('');
+  const [grantAmt, setGrantAmt] = useState('');
+  const [grantChan, setGrantChan] = useState('alipay');
+  const [grantNote, setGrantNote] = useState('');
+  const [grantMsg, setGrantMsg] = useState('');
+  const [coinBusy, setCoinBusy] = useState(false);
+
+  const loadCoins = async (token: string) => {
+    try {
+      const [s, c] = await Promise.all([adminApi.coinsStats(token), adminApi.coinsCodes(token)]);
+      setCoinStats(s); setCoinCodes(c.codes);
+    } catch { /* 忽略:区块降级 */ }
+  };
+  useEffect(() => { if (state.token) loadCoins(state.token).catch(() => {}); /* eslint-disable-line */ }, [state.token]);
+
+  const issueCode = async () => {
+    setCoinBusy(true); setNewCode('');
+    try {
+      const r = await adminApi.coinIssueCode(state.token!, {
+        amount: Number(codeAmt) || 0, channel: codeChan,
+        note: codeNote.trim() || undefined,
+      });
+      setNewCode(r.code);
+      await loadCoins(state.token!);
+    } catch (e) { setNewCode('签发失败: ' + (e as Error).message); }
+    finally { setCoinBusy(false); }
+  };
+  const doGrant = async () => {
+    setCoinBusy(true); setGrantMsg('');
+    try {
+      const r = await adminApi.coinGrant(state.token!, {
+        userId: Number(grantUid) || 0, amount: Number(grantAmt) || 0, channel: grantChan,
+        note: grantNote.trim() || undefined,
+      });
+      setGrantMsg(`完成: 用户 #${grantUid} 余额 ${r.balance}`);
+      await loadCoins(state.token!);
+    } catch (e) { setGrantMsg('加币失败: ' + (e as Error).message); }
+    finally { setCoinBusy(false); }
+  };
+
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
@@ -175,6 +222,65 @@ export default function Admin() {
         </tbody>
       </table>
       <p className="hint">共 {state.totalRooms} 个临时房间 · 管理员可见元数据与密文文件,但无法解密任何消息(E2EE)</p>
+
+      <h3 style={{ fontSize: 14, color: 'var(--text-dim)', margin: '18px 0 8px' }}>林币管理(虚拟货币:充值码签发 / 人工加币 / 流通统计)</h3>
+      <div className="admin-grid" style={{ marginBottom: 10 }}>
+        <div className="stat"><div className="num">{coinStats?.totalCoinsInCirculation ?? '-'}</div><div className="label">流通林币总量</div></div>
+        <div className="stat"><div className="num">{coinStats?.ledgerEntries ?? '-'}</div><div className="label">流水记录数</div></div>
+      </div>
+
+      <div className="card" style={{ padding: 14, marginBottom: 10 }}>
+        <div style={{ fontSize: 13, marginBottom: 8 }}>签发充值码(用户付款对账后发放;用户 App 内「兑换」入账)</div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input className="input" style={{ width: 100 }} type="number" value={codeAmt} onChange={(e) => setCodeAmt(e.target.value)} placeholder="金额" />
+          <select className="input" style={{ width: 110 }} value={codeChan} onChange={(e) => setCodeChan(e.target.value)}>
+            <option value="wechat">微信</option>
+            <option value="alipay">支付宝</option>
+            <option value="bank">银行卡</option>
+            <option value="manual">手动/其他</option>
+          </select>
+          <input className="input" style={{ flex: 1, minWidth: 140 }} value={codeNote} onChange={(e) => setCodeNote(e.target.value)} placeholder="备注(如 订单号/收款人)" />
+          <button className="btn btn-primary" onClick={issueCode} disabled={coinBusy}>{coinBusy ? '处理中…' : '签发充值码'}</button>
+        </div>
+        {newCode && <p className="hint" style={{ marginTop: 8 }}>{newCode.startsWith('签发失败') ? <span style={{ color: 'var(--danger)' }}>{newCode}</span> : <>新充值码:<span className="mono" style={{ fontWeight: 700, fontSize: 13 }}>{newCode}</span>(复制发给用户,用户 App 内「我的→林币→兑换充值码」输入即可入账)</>}</p>}
+      </div>
+
+      <div className="card" style={{ padding: 14, marginBottom: 10 }}>
+        <div style={{ fontSize: 13, marginBottom: 8 }}>人工加币 / 扣币(对账兜底;金额正数加、负数扣)</div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input className="input" style={{ width: 90 }} type="number" value={grantUid} onChange={(e) => setGrantUid(e.target.value)} placeholder="用户ID" />
+          <input className="input" style={{ width: 90 }} type="number" value={grantAmt} onChange={(e) => setGrantAmt(e.target.value)} placeholder="金额" />
+          <select className="input" style={{ width: 110 }} value={grantChan} onChange={(e) => setGrantChan(e.target.value)}>
+            <option value="wechat">微信</option>
+            <option value="alipay">支付宝</option>
+            <option value="bank">银行卡</option>
+            <option value="manual">手动/其他</option>
+          </select>
+          <input className="input" style={{ flex: 1, minWidth: 140 }} value={grantNote} onChange={(e) => setGrantNote(e.target.value)} placeholder="备注" />
+          <button className="btn btn-primary" onClick={doGrant} disabled={coinBusy}>{coinBusy ? '处理中…' : '加/扣币'}</button>
+        </div>
+        {grantMsg && <p className="hint" style={{ marginTop: 8, color: grantMsg.startsWith('完成') ? 'var(--ok, #34c759)' : 'var(--danger)' }}>{grantMsg}</p>}
+      </div>
+
+      {coinCodes.length > 0 && (
+        <>
+          <div style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 6 }}>最近充值码(50 条)</div>
+          <table className="list">
+            <thead><tr><th>充值码</th><th>金额</th><th>签发人</th><th>使用人</th><th>备注</th></tr></thead>
+            <tbody>
+              {coinCodes.map((c, i) => (
+                <tr key={i} style={c.used_by ? { opacity: 0.55 } : undefined}>
+                  <td className="mono" style={{ fontSize: 11 }}>{String(c.code)}</td>
+                  <td>{c.amount}</td>
+                  <td>{String(c.created_by)}</td>
+                  <td>{c.used_by ? '#' + String(c.used_by) : <span style={{ color: 'var(--ok, #34c759)' }}>未使用</span>}</td>
+                  <td style={{ fontSize: 11 }}>{String(c.note || '-')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
 
       <h3 style={{ fontSize: 14, color: 'var(--text-dim)', margin: '18px 0 8px' }}>错误日志</h3>
       <div className="mono-block" style={{ maxHeight: 220, overflowY: 'auto' }}>

@@ -15,6 +15,7 @@ import { adminRouter } from './routes/admin.js';
 import { backupRouter } from './routes/backup.js';
 import { diagRouter } from './routes/diag.js';
 import { realnameRouter } from './routes/realname.js';
+import { coinsRouter, coinsAdminRouter } from './routes/coins.js';
 import { clientIp, rateLimit } from './ratelimit.js';
 import { logger } from './logger.js';
 import { healthCheckDb } from './db.js';
@@ -72,6 +73,9 @@ export function buildApp(): Express {
 
   // 实名认证(云市场「身份证二要素」,服务端代理;AppCode 只存服务端,不下发客户端)
   app.use('/api/realname', realnameRouter);
+  // 林币(虚拟货币):用户端余额/转账/兑换/充值单;管理员端 /api/admin/coins/* 发码与人工加币
+  app.use('/api/coins', coinsRouter);
+  app.use('/api/admin/coins', coinsAdminRouter);
 
   // 404
   app.use('/api', (_req, res) => res.status(404).json({ error: 'not_found' }));

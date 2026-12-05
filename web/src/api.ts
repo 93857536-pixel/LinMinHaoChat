@@ -183,5 +183,14 @@ export const adminApi = {
     request<{ ok: true; logs: string[] }>(`/admin/logs?lines=${lines}`, { token }),
   audit: (token: string) =>
     request<{ ok: true; audit: Record<string, unknown>[] }>('/admin/audit', { token }),
+  // 林币管理(充值码签发 / 人工加币 / 充值码列表 / 全局统计;挂载于 /api/admin/coins)
+  coinsStats: (token: string) =>
+    request<{ ok: true; totalCoinsInCirculation: number; ledgerEntries: number }>('/admin/coins/stats', { token }),
+  coinsCodes: (token: string) =>
+    request<{ ok: true; codes: Record<string, unknown>[] }>('/admin/coins/codes', { token }),
+  coinIssueCode: (token: string, body: { amount: number; channel?: string; note?: string; ttlDays?: number }) =>
+    request<{ ok: true; code: string; amount: number; ttlDays: number }>('/admin/coins/codes', { body, token }),
+  coinGrant: (token: string, body: { userId: number; amount: number; channel?: string; note?: string }) =>
+    request<{ ok: true; balance: number | null }>('/admin/coins/grant', { body, token }),
   health: () => request<{ ok: true; db: boolean; uptime: number; ts: number }>('/health'),
 };
