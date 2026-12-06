@@ -678,10 +678,93 @@ enum CoinsAPI {
         let transactions: [Txn]
     }
 
+    /// v2:转账改为挂起式(pending),领取后对方才入账;响应带 transferId/status/expiresAt
     struct TransferResult: Decodable {
         let ok: Bool
         let fromBalance: Int
-        let toBalance: Int
+        let toBalance: Int?
+        let transferId: Int?
+        let status: String?
+        let expiresAt: Int64?
+        let roomId: String?
+    }
+
+    /// 我收到的待领取转账(GET /coins/transfers/pending)
+    struct PendingTransfer: Decodable, Identifiable, Equatable {
+        let id: Int
+        let from: Int
+        let fromNick: String?
+        let amount: Int
+        let note: String?
+        let status: String
+        let expiresAt: Int64?
+    }
+
+    struct PendingResult: Decodable {
+        let ok: Bool
+        let transfers: [PendingTransfer]
+    }
+
+    /// 领取转账结果(POST /coins/transfers/:id/claim)
+    struct ClaimTransferResult: Decodable {
+        let ok: Bool
+        let amount: Int
+        let balance: Int
+        let fromNick: String?
+    }
+
+    /// 单笔转账终态(GET /coins/transfers/:id)
+    struct TransferDetail: Decodable, Equatable {
+        let id: Int
+        let from: Int
+        let fromNick: String?
+        let to: Int?
+        let toNick: String?
+        let amount: Int
+        let note: String?
+        let status: String
+        let expiresAt: Int64?
+        let claimedAt: Int64?
+        let mine: Bool?
+    }
+
+    struct TransferDetailResult: Decodable {
+        let ok: Bool
+        let transfer: TransferDetail
+    }
+
+    /// 群红包(POST /coins/redpack/send、GET /coins/redpack/:id 同构)
+    struct RedpackInfo: Decodable, Equatable {
+        let id: Int
+        let roomId: String?
+        let senderId: Int?
+        let senderNick: String?
+        let amount: Int
+        let count: Int
+        let remainAmount: Int?
+        let remainCount: Int?
+        let status: String
+        let note: String?
+        let expiresAt: Int64?
+        let isRandom: Bool?
+        let claimedCount: Int?
+        let myShare: Int?
+    }
+
+    struct RedpackSendResult: Decodable {
+        let ok: Bool
+        let rp: RedpackInfo
+    }
+
+    struct RedpackDetailResult: Decodable {
+        let ok: Bool
+        let rp: RedpackInfo
+    }
+
+    struct ClaimRedpackResult: Decodable {
+        let ok: Bool
+        let amount: Int
+        let remainCount: Int
     }
 
     struct RedeemResult: Decodable {
@@ -732,6 +815,68 @@ enum CoinsAPI {
     static func charge(amount: Int, channel: String, token: String) async throws -> ChargeResult {
         let result: ChargeResult = try await APIClient.request("/coins/charge", body: ["amount": amount, "channel": channel], token: token)
         return result
+    }
+
+    // MARK: - v2 挂起式转账 / 群红包
+
+    /// 我收到的待领取转账(过期的由服务端懒判退回,不返回)
+    static func pendingTransfers(token: String) async throws -> [PendingTransfer] {
+        let result: PendingResult = try await APIClient.request("/coins/transfers/pending", token: token)
+        return result.transfers
+    }
+
+    /// 领取转账(仅收款方;409 expired / already_claimed)
+    static func claimTransfer(id: Int, token: String) async throws -> ClaimTransferResult {
+        try await APIClient.request("/coins/transfers/\(id)/claim", method: "POST", token: token)
+    }
+
+    /// 单笔转账终态(卡片刷新用)
+    static func transferDetail(id: Int, token: String) async throws -> TransferDetail {
+        let result: TransferDetailResult = try await APIClient.request("/coins/transfers/\(id)", token: token)
+        return result.transfer
+    }
+
+    /// 发群红包(金额 >= 份数;份数 <= 群成员数-1)
+    static func sendRedpack(roomId: String, totalAmount: Int, totalCount: Int,
+                            isRandom: Bool = true, note: String?, token: String) async throws -> RedpackInfo {
+        var body: [String: Any] = [
+            "roomId": roomId,
+            "totalAmount": totalAmount,
+            "totalCount": totalCount,
+            "isRandom": isRandom,
+        ]
+        if let note, !note.isEmpty { body["note"] = note }
+        let result: RedpackSendResult = try await APIClient.request("/coins/redpack/send", body: body, token: token)
+        return result.rp
+    }
+
+    /// 抢红包(每人一份;409 finished / already_claimed / expired)
+    static func claimRedpack(id: Int, token: String) async throws -> ClaimRedpackResult {
+        try await APIClient.request("/coins/redpack/\(id)/claim", method: "POST", token: token)
+    }
+
+    /// 红包详情(含 claimedCount / myShare,卡片终态刷新用)
+    static func redpackDetail(id: Int, token: String) async throws -> RedpackInfo {
+        let result: RedpackDetailResult = try await APIClient.request("/coins/redpack/\(id)", token: token)
+        return result.rp
+    }
+}
+
+// MARK: - 林币卡片状态映射
+
+extension CoinsAPI.TransferDetail {
+    var cardState: CoinCardState {
+        CoinCardState(status: status, remainCount: nil, myShare: nil,
+                      fromNick: fromNick, amount: amount, count: nil,
+                      note: note, loaded: true)
+    }
+}
+
+extension CoinsAPI.RedpackInfo {
+    var cardState: CoinCardState {
+        CoinCardState(status: status, remainCount: remainCount, myShare: myShare,
+                      fromNick: senderNick, amount: amount, count: count,
+                      note: note, loaded: true)
     }
 }
 

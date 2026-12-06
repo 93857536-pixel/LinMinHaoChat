@@ -216,6 +216,54 @@ export interface CoinTxn {
   ts: number;
 }
 
+/** 我收到的待领取转账(GET /coins/transfers/pending) */
+export interface PendingTransfer {
+  id: number;
+  from: number;
+  fromNick: string;
+  amount: number;
+  note: string | null;
+  status: 'pending' | string;
+  expiresAt: number;
+}
+
+/** 单笔转账(GET /coins/transfers/:id) */
+export interface CoinTransferView {
+  id: number;
+  from: number;
+  fromNick: string;
+  to: number;
+  toNick: string;
+  amount: number;
+  note: string | null;
+  status: 'pending' | 'claimed' | 'expired' | string;
+  expiresAt: number;
+  claimedAt: number | null;
+  /** true = 我是发起方(不能领自己的转账) */
+  mine: boolean;
+}
+
+/** 群红包(GET /coins/redpack/:id 比 send 多 isRandom/claimedCount/myShare) */
+export interface RedpackView {
+  id: number;
+  roomId: string;
+  senderId: number;
+  senderNick: string;
+  /** 总金额 */
+  amount: number;
+  /** 总份数 */
+  count: number;
+  remainAmount: number;
+  remainCount: number;
+  status: 'active' | 'finished' | 'refunded' | string;
+  note: string | null;
+  expiresAt: number;
+  isRandom?: boolean;
+  claimedCount?: number;
+  /** 我抢到的金额(null = 未抢/发主) */
+  myShare?: number | null;
+}
+
 export const coinsExt = {
   /** 我的余额 */
   balance: (token: string) =>
@@ -223,12 +271,49 @@ export const coinsExt = {
   /** 林币流水(最近 100 条) */
   transactions: (token: string) =>
     req<{ ok: true; transactions: CoinTxn[] }>('/coins/transactions', { token }),
-  /** 林币转账(好友互转;原子双写,余额不足 402) */
+  /**
+   * 林币转账 v2(挂起式):扣发起方余额 → pending(24h),对方领取才入账。
+   * toBalance 是**对方未变**的余额(挂起中不计入任何人可用余额)。
+   */
   transfer: (toUserId: number, amount: number, note: string | undefined, token: string) =>
-    req<{ ok: true; fromBalance: number; toBalance: number }>('/coins/transfer', {
+    req<{
+      ok: true;
+      transferId: number;
+      status: 'pending';
+      fromBalance: number;
+      toBalance: number;
+      expiresAt: number;
+      roomId: string | null;
+    }>('/coins/transfer', {
       body: { toUserId, amount, note },
       token,
     }),
+  /** 我收到的待领取转账(过期由服务端懒判退回) */
+  pendingTransfers: (token: string) =>
+    req<{ ok: true; transfers: PendingTransfer[] }>('/coins/transfers/pending', { token }),
+  /** 领取转账(仅收款方;409 expired/already_claimed) */
+  claimTransfer: (id: number, token: string) =>
+    req<{ ok: true; amount: number; balance: number; fromNick: string }>(
+      `/coins/transfers/${id}/claim`,
+      { method: 'POST', token }
+    ),
+  /** 单笔转账详情(卡片终态刷新;仅发起/收款方可查) */
+  transferDetail: (id: number, token: string) =>
+    req<{ ok: true; transfer: CoinTransferView }>(`/coins/transfers/${id}`, { token }),
+  /** 发群红包(群成员;totalAmount >= totalCount) */
+  sendRedpack: (
+    body: { roomId: string; totalAmount: number; totalCount: number; isRandom?: boolean; note?: string },
+    token: string
+  ) => req<{ ok: true; rp: RedpackView }>('/coins/redpack/send', { body, token }),
+  /** 抢一份(409 finished/already_claimed/expired;403 sender/not_member) */
+  claimRedpack: (id: number, token: string) =>
+    req<{ ok: true; amount: number; remainCount: number; isLucky?: boolean }>(
+      `/coins/redpack/${id}/claim`,
+      { method: 'POST', token }
+    ),
+  /** 红包详情(房间成员;卡片终态/剩余份数刷新) */
+  redpackDetail: (id: number, token: string) =>
+    req<{ ok: true; rp: RedpackView }>(`/coins/redpack/${id}`, { token }),
   /** 兑换充值码入账(管理员签发/外部对账到账后发放) */
   redeem: (code: string, token: string) =>
     req<{ ok: true; amount: number; balance: number }>('/coins/redeem', {
@@ -241,6 +326,25 @@ export const coinsExt = {
       '/coins/charge',
       { body: { amount, channel }, token }
     ),
+};
+
+/* ---------------- 聊天 coin 卡片消息(kind=coin,E2EE 同 text/attachment 通道) ---------------- */
+/**
+ * server chat.ts 白名单放行 kind='coin'。密文体为 JSON:
+ *   转账 { c:'transfer', id, from, to, amount, note }
+ *   红包 { c:'redpack', id, amount, count, note, senderId }
+ * 这里单独包一层而不是改 web/src/api.ts(该文件是只读锚点),只把 kind 固定为 'coin'。
+ */
+export const coinMsgApi = {
+  send: (
+    roomId: string,
+    body: { iv: string; cipher: string; seq: number; ts: number; meta?: string },
+    token: string
+  ) =>
+    req<{ ok: true; seq: number; id: string; ts: number }>(`/chat/rooms/${roomId}/messages`, {
+      body: { ...body, kind: 'coin' },
+      token,
+    }),
 };
 
 /* ---------------- 工具 ---------------- */

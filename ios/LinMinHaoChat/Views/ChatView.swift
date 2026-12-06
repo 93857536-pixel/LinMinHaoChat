@@ -98,6 +98,20 @@ struct ChatView: View {
     /// 本地消息搜索
     @State private var showSearch = false
     @State private var searchQuery = ""
+    /// 林币:发红包面板
+    @State private var showRedpackSheet = false
+    @State private var rpAmount = ""
+    @State private var rpCount = ""
+    @State private var rpRandom = true
+    @State private var rpNote = ""
+    /// 林币:转账面板
+    @State private var showTransferSheet = false
+    @State private var tfAmount = ""
+    @State private var tfNote = ""
+    /// 私聊对方 uid(转账收款人)
+    @State private var peerUserId: Int?
+    /// 林币操作结果提示
+    @State private var coinNotice: String?
     
     private let recorder = VoiceRecorder()
     private let audioPlayer = AVAudioPlayerCache()
@@ -230,6 +244,23 @@ struct ChatView: View {
                     showFilePicker = true
                 } label: { Label("文件", systemImage: "doc") }
             }
+
+            // 「林币」菜单: 发红包(群) / 转账(私聊)
+            Menu {
+                if roomType == "group" {
+                    Button { showRedpackSheet = true } label: { Label("发红包", systemImage: "gift.fill") }
+                }
+                if peerUserId != nil {
+                    Button { showTransferSheet = true } label: { Label("转账", systemImage: "arrow.left.arrow.right") }
+                }
+                if roomType != "group" && peerUserId == nil {
+                    Text("暂无可用的林币操作")
+                }
+            } label: {
+                Image(systemName: "yensign.circle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(Color.orange)
+            }
                 
                 // 文本输入(输入时发 typing 帧,对方显示"正在输入")
                 TextField("加密消息", text: $inputText, axis: .vertical).lineLimit(1...5).focused($inputFocused).lmhChatInputBubble()
@@ -292,6 +323,10 @@ struct ChatView: View {
             do {
                 let info = try await ChatAPI.room(session.roomId, token: session.token)
                 roomType = info.room.type
+                // 私聊:记录对方 uid(转账收款人)
+                if info.room.type == "dm" {
+                    peerUserId = info.room.memberIds.first { $0 != AppState.shared.userId }
+                }
                 // 刷新本地标签缓存
                 if let localLabel = UserDefaults.standard.string(forKey: "lmh.room.label.\(session.roomId)") {
                     roomLabel = localLabel
@@ -317,6 +352,13 @@ struct ChatView: View {
         .sheet(isPresented: $showPicker) { ImagePicker(image: $selectedImage) }
         .sheet(isPresented: $showForwardSheet) { forwardSheet }
         .sheet(isPresented: $showStarredSheet) { starredSheet }
+        .sheet(isPresented: $showRedpackSheet) { redpackSheet }
+        .sheet(isPresented: $showTransferSheet) { transferSheet }
+        .toast(message: coinNotice ?? "", show: coinNotice != nil)
+        .onChange(of: coinNotice) { _, notice in
+            guard notice != nil else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { coinNotice = nil }
+        }
         .fileImporter(
             isPresented: $showFilePicker,
             allowedContentTypes: [.item],
@@ -522,15 +564,176 @@ struct ChatView: View {
                 attachmentContext: makeAttachmentContext(msg),
                 onSaveImage: makeSaveImageAction(msg),
                 onShareFile: { url in Task { await shareDecrypted(url: url) } },
-                onQuote: { quoteMsg = $0 }
+                onQuote: { quoteMsg = $0 },
+                coinState: msg.coin.map { viewModel.coinState(for: $0) },
+                onClaimCoin: msg.coin.map { card in
+                    { Task { await claimCoin(card) } }
+                },
+                onRefreshCoin: msg.coin.map { card in
+                    { Task { await viewModel.refreshCoinState(card) } }
+                }
             )
             .id(msg.id)
+            .task(id: msg.id) {
+                if let card = msg.coin { await viewModel.ensureCoinState(card) }
+            }
         }
         if !query.isEmpty && filtered.isEmpty {
             Text("未找到匹配「\(query)」的消息")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding()
+        }
+    }
+
+    // MARK: - 林币(转账 / 群红包 / 卡片领取)
+
+    /// 卡片领取(转账收款 / 抢红包)
+    private func claimCoin(_ card: CoinCardInfo) async {
+        let r = await viewModel.claimCoinCard(card)
+        coinNotice = r.message
+        if !r.error { NotificationManager.shared.clearBadge() }
+    }
+
+    /// 发红包面板(群聊)
+    private var redpackSheet: some View {
+        NavigationView {
+            Form {
+                Section("红包金额") {
+                    TextField("总金额(林币)", text: $rpAmount).keyboardType(.numberPad)
+                    TextField("份数(每份至少 1 币)", text: $rpCount).keyboardType(.numberPad)
+                    Toggle("随机金额(拼手气)", isOn: $rpRandom)
+                    TextField("留言(可选)", text: $rpNote)
+                }
+                Section {
+                    Text("发出后群里出现红包卡片;72 小时未抢完自动退回。每人限抢一份,发主不参与。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("发林币红包")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showRedpackSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSending {
+                        ProgressView()
+                    } else {
+                        Button("发送") { Task { await sendRedpack() } }
+                            .disabled(rpAmount.isEmpty || rpCount.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 转账面板(私聊)
+    private var transferSheet: some View {
+        NavigationView {
+            Form {
+                Section("转账") {
+                    TextField("金额(林币)", text: $tfAmount).keyboardType(.numberPad)
+                    TextField("备注(可选)", text: $tfNote)
+                }
+                Section {
+                    Text("转账为挂起式:对方在聊天卡片或林币页点「领取」后才到账,24 小时未领自动退回。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("转账给 \(roomLabel)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showTransferSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSending {
+                        ProgressView()
+                    } else {
+                        Button("转账") { Task { await sendTransfer() } }
+                            .disabled(tfAmount.isEmpty || peerUserId == nil)
+                    }
+                }
+            }
+        }
+    }
+
+    /// POST /coins/redpack/send → 发卡片消息(kind=coin)
+    private func sendRedpack() async {
+        guard let token = AppState.shared.authToken else {
+            coinNotice = "未登录"; return
+        }
+        guard let amount = Int(rpAmount), amount >= 1 else {
+            coinNotice = "总金额需为 ≥1 的整数"; return
+        }
+        guard let count = Int(rpCount), count >= 1 else {
+            coinNotice = "份数需为 ≥1 的整数"; return
+        }
+        guard count <= amount else {
+            coinNotice = "总金额不能少于份数(每份至少 1 币)"; return
+        }
+        isSending = true
+        defer { isSending = false }
+        do {
+            let note = rpNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rp = try await CoinsAPI.sendRedpack(roomId: session.roomId, totalAmount: amount,
+                                                    totalCount: count, isRandom: rpRandom,
+                                                    note: note.isEmpty ? nil : note, token: token)
+            let card = CoinCardInfo(card: .redpack, id: rp.id, amount: rp.amount, count: rp.count,
+                                    note: rp.note, fromId: rp.senderId)
+            try await viewModel.sendCoinCard(card)
+            showRedpackSheet = false
+            rpAmount = ""; rpCount = ""; rpNote = ""
+            coinNotice = "红包已发出,等待群成员领取"
+        } catch let e as ApiError {
+            let text = switch e.message {
+            case "insufficient": "林币余额不足"
+            case "amount_less_than_count": "总金额不能少于份数"
+            case "too_many_claims": "份数不能超过群成员数减一"
+            case "not_member": "你不在该群"
+            case "rate_limited": "操作过于频繁,请稍后"
+            default: "发红包失败,请重试"
+            }
+            coinNotice = text
+        } catch {
+            coinNotice = "发红包失败:\(error.localizedDescription)"
+        }
+    }
+
+    /// POST /coins/transfer(挂起)→ 发转账卡片(kind=coin)
+    private func sendTransfer() async {
+        guard let token = AppState.shared.authToken, let to = peerUserId else {
+            coinNotice = "无法确定收款人"; return
+        }
+        guard let amount = Int(tfAmount), amount >= 1 else {
+            coinNotice = "金额需为 ≥1 的整数"; return
+        }
+        isSending = true
+        defer { isSending = false }
+        do {
+            let note = tfNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = try await CoinsAPI.transfer(toUserId: to, amount: amount,
+                                                note: note.isEmpty ? nil : note, token: token)
+            if let transferId = r.transferId {
+                let card = CoinCardInfo(card: .transfer, id: transferId, amount: amount, count: nil,
+                                        note: note.isEmpty ? nil : note, fromId: AppState.shared.userId)
+                try await viewModel.sendCoinCard(card)
+            }
+            showTransferSheet = false
+            tfAmount = ""; tfNote = ""
+            coinNotice = "转账已挂起,等待对方领取"
+        } catch let e as ApiError {
+            let text = switch e.message {
+            case "insufficient": "林币余额不足"
+            case "rate_limited": "操作过于频繁,请稍后"
+            case "bad_user", "user_not_found": "收款账号无效"
+            case "user_banned": "对方账号不可收款"
+            default: "转账失败,请重试"
+            }
+            coinNotice = text
+        } catch {
+            coinNotice = "转账失败:\(error.localizedDescription)"
         }
     }
 
@@ -825,6 +1028,12 @@ struct MessageBubbleView: View {
     var onShareFile: ((URL) -> Void)? = nil
     /// 引用此消息（仅非附件）
     var onQuote: ((DecryptedMsg) -> Void)? = nil
+    /// 林币卡片终态(转账/红包;nil 时用乐观初值)
+    var coinState: CoinCardState? = nil
+    /// 卡片内「领取」(转账收款 / 抢红包)
+    var onClaimCoin: (() -> Void)? = nil
+    /// 点卡片刷新终态(GET 单条接口)
+    var onRefreshCoin: (() -> Void)? = nil
 
     /// 该消息是否渲染附件媒体(图片/视频/文件)
     private var showsMedia: Bool {
@@ -852,7 +1061,11 @@ struct MessageBubbleView: View {
             if msg.mine { Spacer(minLength: 60) }
             VStack(alignment: msg.mine ? .trailing : .leading, spacing: 3) {
                 if !msg.mine { Text(msg.label).font(.caption2).foregroundStyle(.secondary) }
-                if showsMedia {
+                if let card = msg.coin {
+                    CoinCardView(card: card, state: coinState, mine: msg.mine,
+                                 onClaim: { onClaimCoin?() },
+                                 onRefresh: { onRefreshCoin?() })
+                } else if showsMedia {
                     if let ctx = attachmentContext, let att = msg.att {
                         AttachmentMediaView(msg: msg, roomId: ctx.roomId, sessionKey: ctx.sessionKey,
                                             token: ctx.token, onShareFile: onShareFile)
@@ -901,5 +1114,126 @@ struct MessageBubbleView: View {
         .onTapGesture {
             if let mime = msg.att?.mime, mime.hasPrefix("audio/"), let fn = onPlayVoice { fn() }
         }
+    }
+}
+// MARK: - 林币聊天卡片(转账=橙色 / 红包=红色)
+
+/// kind=coin 的 E2EE 消息解密后的卡片:展示金额/留言/剩余份数,内置「领取」按钮。
+/// 已领取 / 已过期 / 已抢完自动置灰;点卡片可拉单条接口刷新终态。
+struct CoinCardView: View {
+    let card: CoinCardInfo
+    let state: CoinCardState?
+    let mine: Bool
+    let onClaim: () -> Void
+    let onRefresh: () -> Void
+
+    private var isTransfer: Bool { card.isTransfer }
+
+    private var st: CoinCardState {
+        if let state { return state }
+        return CoinCardState(status: isTransfer ? "pending" : "active",
+                             remainCount: card.count, myShare: nil, fromNick: nil,
+                             amount: card.amount, count: card.count, note: card.note,
+                             loaded: false)
+    }
+
+    private var title: String {
+        let who = st.fromNick ?? card.fromId.map { "账号\($0)" } ?? "对方"
+        if mine {
+            return isTransfer ? "你发起的转账" : "你发出的红包(\(card.count ?? 0) 份)"
+        }
+        return isTransfer ? "\(who) 转账给你" : "\(who) 发出的红包(\(card.count ?? 0) 份)"
+    }
+
+    private var statusText: String {
+        if isTransfer {
+            switch st.status {
+            case "claimed": return "已领取"
+            case "expired", "refunded": return "已过期退回"
+            default: return mine ? "待对方领取" : "待领取"
+            }
+        }
+        if st.status == "refunded" { return "已过期退回" }
+        if st.status == "finished" { return "已抢完" }
+        if let r = st.remainCount, r <= 0 { return "已抢完" }
+        return "剩 \(st.remainCount ?? card.count ?? 0) 份"
+    }
+
+    private var canClaim: Bool {
+        guard !mine else { return false }
+        if isTransfer {
+            return st.status == "pending" || st.status == "unknown"
+        }
+        if st.myShare != nil { return false }
+        if st.status == "finished" || st.status == "refunded" { return false }
+        if let r = st.remainCount, r <= 0 { return false }
+        return true
+    }
+
+    private var buttonTitle: String {
+        if mine { return isTransfer ? "等待对方领取" : "等待群成员领取" }
+        if isTransfer { return st.transferButtonTitle }
+        return st.redpackButtonTitle
+    }
+
+    private var gradient: LinearGradient {
+        isTransfer
+            ? LinearGradient(colors: [Color(red: 1.00, green: 0.62, blue: 0.20),
+                                      Color(red: 0.94, green: 0.43, blue: 0.09)],
+                             startPoint: .topLeading, endPoint: .bottomTrailing)
+            : LinearGradient(colors: [Color(red: 0.88, green: 0.29, blue: 0.26),
+                                      Color(red: 0.67, green: 0.12, blue: 0.15)],
+                             startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: isTransfer ? "arrow.left.arrow.right.circle.fill" : "gift.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                Text(isTransfer ? "林币转账" : "林币红包")
+                    .font(.footnote.weight(.semibold))
+                Spacer(minLength: 4)
+                Text(statusText)
+                    .font(.caption2)
+                    .opacity(0.9)
+            }
+            Text(title)
+                .font(.caption)
+                .opacity(0.95)
+                .lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(card.amount)")
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                Text("林币").font(.caption2)
+            }
+            if let note = card.note, !note.isEmpty {
+                Text(note).font(.caption2).opacity(0.9).lineLimit(2)
+            }
+            if !isTransfer, let share = st.myShare {
+                Text("你抢到 \(share) 林币")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.95)
+            }
+            Button(action: onClaim) {
+                Text(buttonTitle)
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(canClaim ? 0.95 : 0.32), in: Capsule())
+                    .foregroundStyle(canClaim ? (isTransfer ? Color.orange : Color.red)
+                                              : Color.white.opacity(0.9))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canClaim)
+        }
+        .padding(12)
+        .frame(width: 248, alignment: .leading)
+        .background(gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .foregroundStyle(.white)
+        .contentShape(Rectangle())
+        .onTapGesture { onRefresh() }
+        .accessibilityElement(children: .combine)
     }
 }

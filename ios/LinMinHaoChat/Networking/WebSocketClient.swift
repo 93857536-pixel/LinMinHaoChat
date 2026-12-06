@@ -1,5 +1,31 @@
 import Foundation
 
+/// 林币 WS 事件里的转账载荷(type=coin_transfer / coin_transfer_update)
+struct CoinTransferFrame: Decodable {
+    let id: Int
+    let from: Int?
+    let to: Int?
+    let amount: Int?
+    let note: String?
+    let status: String?
+    let expiresAt: Int64?
+}
+
+/// 林币 WS 事件里的红包载荷(type=coin_redpack)
+struct CoinRpFrame: Decodable {
+    let id: Int
+    let roomId: String?
+    let senderId: Int?
+    let senderNick: String?
+    let amount: Int?
+    let count: Int?
+    let remainAmount: Int?
+    let remainCount: Int?
+    let status: String?
+    let note: String?
+    let expiresAt: Int64?
+}
+
 /// WebSocket 帧 —— 与 web/src/ws.ts 的 WsMsg 对应
 struct WsFrame: Decodable {
     let type: String
@@ -22,9 +48,26 @@ struct WsFrame: Decodable {
     /// 消息文本(当 kind=msg 且有 plainText 时直接展示,跳过解密)
     let plainText: String?
 
+    // MARK: 林币 v2 事件字段
+    /// coin_transfer / coin_transfer_update
+    let transfer: CoinTransferFrame?
+    /// coin_redpack
+    let rp: CoinRpFrame?
+    /// coin_redpack_* 事件的红包 ID
+    let rpId: Int?
+    /// coin_redpack_claim:剩余份数
+    let remainCount: Int?
+    /// coin_redpack_update:refunded | finished
+    let status: String?
+    /// coin_redpack_my_share:我抢到的金额
+    let amount: Int?
+    /// coin_redpack_claim:最后抢到的人
+    let lastClaimerId: Int?
+
     private enum CodingKeys: String, CodingKey {
         case type, roomId, seq, id, senderId, anonId, ts, kind, onlineIps, online, serverTime, t, error
         case userId, lastSeq, plainText
+        case transfer, rp, rpId, remainCount, status, amount, lastClaimerId
     }
 
     /// online 可能是 [number] 或 [string],统一转成 [String]
@@ -46,6 +89,13 @@ struct WsFrame: Decodable {
         userId = try c.decodeIfPresent(Int.self, forKey: .userId)
         lastSeq = try c.decodeIfPresent(Int.self, forKey: .lastSeq)
         plainText = try c.decodeIfPresent(String.self, forKey: .plainText)
+        transfer = try? c.decodeIfPresent(CoinTransferFrame.self, forKey: .transfer)
+        rp = try? c.decodeIfPresent(CoinRpFrame.self, forKey: .rp)
+        rpId = try c.decodeIfPresent(Int.self, forKey: .rpId)
+        remainCount = try c.decodeIfPresent(Int.self, forKey: .remainCount)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        amount = try c.decodeIfPresent(Int.self, forKey: .amount)
+        lastClaimerId = try c.decodeIfPresent(Int.self, forKey: .lastClaimerId)
     }
 
     private static func decodeOnline(from c: KeyedDecodingContainer<CodingKeys>) -> [String]? {

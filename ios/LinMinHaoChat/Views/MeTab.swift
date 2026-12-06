@@ -10,6 +10,7 @@ import UIKit
 struct MeTab: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var channel = NetworkChannel.shared // 网络通道状态(UI 刷新跟随探测结果)
+    @ObservedObject private var coinsCenter = CoinsCenter.shared // 林币中心(待领取角标)
     @State private var showLogin = false
     @State private var logContent = ""
     @State private var showLogSheet = false
@@ -358,7 +359,17 @@ struct MeTab: View {
                             CoinsView()
                                 .environmentObject(appState)
                         } label: {
-                            meRow("我的林币", icon: "yensign.circle.fill", tint: .orange)
+                            HStack {
+                                meRow("我的林币", icon: "yensign.circle.fill", tint: .orange)
+                                if coinsCenter.pendingCount > 0 {
+                                    Spacer()
+                                    Text("\(coinsCenter.pendingCount) 待领取")
+                                        .font(.caption2)
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(Color.orange.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(.orange)
+                                }
+                            }
                         }
                     }
                 }

@@ -16,6 +16,8 @@ final class ChatRoomViewModel: ObservableObject {
     @Published var errorMessage: String?
     /// 对方正在输入(4 秒内无后续 typing 帧自动复位)
     @Published var peerTyping = false
+    /// 林币卡片终态缓存(key: "t<transferId>" / "r<redpackId>")
+    @Published var coinStates: [String: CoinCardState] = [:]
 
     let roomId: String
     private let token: String        // 账号 JWT
@@ -166,11 +168,16 @@ final class ChatRoomViewModel: ObservableObject {
             att = DecryptedMsg.AttachmentInfo(attId: a.attId ?? "", name: a.name, size: a.size, mime: a.mime)
         }
 
+        // 林币卡片(kind=coin):密文体带 c=transfer|redpack
+        let coin = body.coin
+        let displayText: String = coin?.previewText ?? body.attachment?.name ?? body.text ?? "(无法解析的消息)"
+
         return DecryptedMsg(
             id: m.id, seq: m.seq, label: label, mine: mine,
-            text: body.attachment?.name ?? body.text ?? "(无法解析的消息)",
+            text: displayText,
             ts: m.ts, kind: m.kind, att: att,
-            quoteText: body.quote
+            quoteText: body.quote,
+            coin: coin
         )
     }
 
@@ -203,6 +210,8 @@ final class ChatRoomViewModel: ObservableObject {
                 Task { await pullNew() }
             }
             hasConnectedBefore = true
+            // 林币:连上后补拉一次待领取转账(离线期间的 coin_transfer 不会补推)
+            Task { await CoinsCenter.shared.refreshPending(token: token) }
         case .reconnecting:
             statusText = "连接断开,正在重连…"
         case .closed:
@@ -246,8 +255,197 @@ final class ChatRoomViewModel: ObservableObject {
             statusText = "已连接 · 端到端加密"
         case "error":
             if let e = frame.error { statusText = "服务器:\(e)" }
+        // MARK: 林币 v2 事件(服务端 notifyUserCoins / broadcastCoinsRoom)
+        case "coin_transfer":
+            handleCoinTransfer(frame)
+        case "coin_transfer_update":
+            // 我发起的转账状态变化(claimed / expired):刷新卡片
+            if let t = frame.transfer, let status = t.status {
+                var st = coinStates["t\(t.id)"] ?? CoinCardState()
+                st.status = status
+                st.loaded = true
+                coinStates["t\(t.id)"] = st
+                CoinsCenter.shared.bump()
+            }
+        case "coin_redpack":
+            // 群红包发出(卡片消息靠 kind=coin 历史/增量拉取补齐)
+            if let rp = frame.rp {
+                var st = coinStates["r\(rp.id)"] ?? CoinCardState()
+                st.status = rp.status ?? "active"
+                st.remainCount = rp.remainCount
+                st.amount = rp.amount
+                st.count = rp.count
+                st.fromNick = rp.senderNick
+                st.note = rp.note
+                st.loaded = true
+                coinStates["r\(rp.id)"] = st
+                Task { await pullNew() }
+            }
+        case "coin_redpack_claim":
+            // 群成员抢红包:只广播剩余份数(金额私发)
+            if let id = frame.rpId {
+                var st = coinStates["r\(id)"] ?? CoinCardState()
+                if let remain = frame.remainCount {
+                    st.remainCount = remain
+                    if remain <= 0 { st.status = "finished" }
+                }
+                coinStates["r\(id)"] = st
+            }
+        case "coin_redpack_update":
+            // 红包终态:refunded(过期退回)/ finished(抢完)
+            if let id = frame.rpId, let status = frame.status {
+                var st = coinStates["r\(id)"] ?? CoinCardState()
+                st.status = status
+                st.loaded = true
+                coinStates["r\(id)"] = st
+            }
+        case "coin_redpack_my_share":
+            // 我抢到的金额(私发)
+            if let id = frame.rpId, let amount = frame.amount {
+                var st = coinStates["r\(id)"] ?? CoinCardState()
+                st.myShare = amount
+                st.loaded = true
+                coinStates["r\(id)"] = st
+                CoinsCenter.shared.bump()
+            }
         default:
             break
+        }
+    }
+
+    /// coin_transfer:我收到的挂起转账 → 刷新待领取列表;非前台发本地通知「你有 N 林币待领取」
+    private func handleCoinTransfer(_ frame: WsFrame) {
+        guard let t = frame.transfer else { return }
+        var st = coinStates["t\(t.id)"] ?? CoinCardState()
+        if let status = t.status { st.status = status }
+        if let amount = t.amount { st.amount = amount }
+        if let note = t.note { st.note = note }
+        st.loaded = true
+        coinStates["t\(t.id)"] = st
+
+        guard t.to == AppState.shared.userId, (t.status ?? "pending") == "pending" else { return }
+        let amount = t.amount ?? 0
+        CoinsCenter.shared.bump()
+        Task {
+            await CoinsCenter.shared.refreshPending(token: token)
+            await NotificationManager.shared.onCoinTransfer(amount: amount)
+        }
+    }
+
+    // MARK: - 林币卡片(转账/红包)
+
+    /// 卡片当前状态(未拉到时按元数据给一个乐观初值)
+    func coinState(for card: CoinCardInfo) -> CoinCardState {
+        if let st = coinStates[card.stateKey] { return st }
+        var st = CoinCardState()
+        st.status = card.isTransfer ? "pending" : "active"
+        st.amount = card.amount
+        st.count = card.count
+        st.remainCount = card.count
+        st.note = card.note
+        return st
+    }
+
+    /// 卡片首次出现时拉取终态(已有则跳过;失败标记 loaded 避免反复请求)
+    func ensureCoinState(_ card: CoinCardInfo) async {
+        let key = card.stateKey
+        guard coinStates[key]?.loaded != true else { return }
+        await refreshCoinState(card)
+    }
+
+    /// GET /coins/transfers/:id 或 /coins/redpack/:id 刷新终态
+    func refreshCoinState(_ card: CoinCardInfo) async {
+        let key = card.stateKey
+        do {
+            let st: CoinCardState
+            if card.isTransfer {
+                st = try await CoinsAPI.transferDetail(id: card.id, token: token).cardState
+            } else {
+                st = try await CoinsAPI.redpackDetail(id: card.id, token: token).cardState
+            }
+            coinStates[key] = st
+        } catch {
+            var st = coinStates[key] ?? coinState(for: card)
+            st.loaded = true
+            coinStates[key] = st
+        }
+    }
+
+    /// 卡片内「领取」:POST claim,成功刷新余额/流水;失败刷新终态并返回中文提示
+    func claimCoinCard(_ card: CoinCardInfo) async -> (message: String, error: Bool) {
+        do {
+            if card.isTransfer {
+                let r = try await CoinsAPI.claimTransfer(id: card.id, token: token)
+                var st = coinStates[card.stateKey] ?? CoinCardState()
+                st.status = "claimed"
+                st.amount = r.amount
+                if let nick = r.fromNick { st.fromNick = nick }
+                st.loaded = true
+                coinStates[card.stateKey] = st
+                CoinsCenter.shared.bump()
+                await CoinsCenter.shared.refreshPending(token: token)
+                return ("已领取 \(r.amount) 林币(余额 \(r.balance))", false)
+            } else {
+                let r = try await CoinsAPI.claimRedpack(id: card.id, token: token)
+                var st = coinStates[card.stateKey] ?? CoinCardState()
+                st.remainCount = r.remainCount
+                st.myShare = r.amount
+                if r.remainCount <= 0 { st.status = "finished" }
+                st.loaded = true
+                coinStates[card.stateKey] = st
+                CoinsCenter.shared.bump()
+                return ("抢到 \(r.amount) 林币(还剩 \(r.remainCount) 份)", false)
+            }
+        } catch let e as ApiError {
+            await refreshCoinState(card)
+            let text: String
+            switch e.message {
+            case "expired": text = "已过期,金额已退回"
+            case "already_claimed": text = "已经领取过了"
+            case "finished": text = "红包已抢完"
+            case "sender": text = "不能领取自己发的红包"
+            case "not_member": text = "你不在该群,无法领取"
+            case "forbidden": text = "只有收款方可以领取"
+            case "rate_limited": text = "操作过于频繁,请稍后"
+            default: text = "领取失败,请稍后重试"
+            }
+            return (text, true)
+        } catch {
+            return ("领取失败,请稍后重试", true)
+        }
+    }
+
+    /// 发送一张林币卡片消息(kind=coin),本地回显
+    func sendCoinCard(_ card: CoinCardInfo) async throws {
+        guard let sessionKey = keyCache else { throw CryptoError.missingIdentity }
+        let ts = TimeUtil.nowMs
+        let targetSeq = lastSeq + 1
+        let plaintext = MessageCrypto.encodeCoinCard(card)
+        let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: plaintext,
+                                                   roomId: roomId, seq: targetSeq, ts: ts)
+        do {
+            let r = try await ChatAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
+                                           seq: targetSeq, ts: ts, kind: "coin", token: token)
+            lastSeq = r.seq
+            var st = CoinCardState()
+            st.status = card.isTransfer ? "pending" : "active"
+            st.amount = card.amount
+            st.count = card.count
+            st.remainCount = card.count
+            st.note = card.note
+            st.loaded = true
+            coinStates[card.stateKey] = st
+            messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
+                                         text: card.previewText, ts: r.ts, kind: "coin",
+                                         isRead: true, coin: card))
+            updatePreview()
+        } catch let e as ApiError where e.status == 409 {
+            if let expected = e.data?["seq"] as? Int {
+                lastSeq = expected - 1
+                try await sendCoinCard(card)
+            } else {
+                throw e
+            }
         }
     }
 

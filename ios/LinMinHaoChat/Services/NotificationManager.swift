@@ -70,6 +70,16 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         send(label, body: body, roomId: roomId)
     }
 
+    /// 收到林币转账(coin_transfer):非前台时本地通知「你有 N 林币待领取」;前台只刷角标/界面
+    func onCoinTransfer(amount: Int, fromNick: String? = nil) async {
+        guard !isAppInForeground() else {
+            updateBadgeCountFromAppState()
+            return
+        }
+        let who = fromNick?.isEmpty == false ? "\(fromNick!) " : ""
+        send("林币转账", body: "\(who)你有 \(amount) 林币待领取")
+    }
+
     /// 清角标(进入聊天时调用)
     func clearBadge() {
         guard currentBadgeCount > 0 else { return }

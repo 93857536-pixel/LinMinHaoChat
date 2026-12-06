@@ -105,6 +105,8 @@ export function encodeMessageBody(text: string): string {
 export interface DecodedBody {
   t?: string;
   f?: { attId?: string; name: string; size: number; mime: string };
+  /** kind='coin' 的卡片载荷(转账/红包,见 features/coins/cardData.ts) */
+  c?: unknown;
 }
 
 export function decodeMessageBody(raw: string): DecodedBody {

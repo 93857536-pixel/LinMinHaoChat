@@ -16,7 +16,10 @@ import { voiceSupported, startVoiceRecording, stopVoiceRecording, cancelVoiceRec
 import MessageActionSheet from '../features/chat/MessageActionSheet';
 import ForwardDialog from '../features/chat/ForwardDialog';
 import MemberManageScreen from '../features/chat/MemberManageScreen';
-import { msgExt } from '../features/api-ext';
+import CoinCard from '../features/coins/CoinCard';
+import CoinSendSheet from '../features/coins/CoinSendSheet';
+import { parseCoinCard, type CoinCardData } from '../features/coins/cardData';
+import { msgExt, coinMsgApi } from '../features/api-ext';
 import { isMuted, toggleMuted } from '../roomFlags';
 
 interface DecryptedMsg {
@@ -25,9 +28,11 @@ interface DecryptedMsg {
   mine: boolean;
   senderId: number | null;
   ts: number;
-  kind: 'msg' | 'attachment';
+  kind: 'msg' | 'attachment' | 'coin';
   text: string;
   att?: { attId: string; name: string; size: number; mime: string };
+  /** kind='coin' 时的卡片载荷(转账/红包) */
+  coin?: CoinCardData;
   read?: boolean;
   /** 原始密文载荷(转发时要用:解密原文 → 目标房间重加密) */
   iv?: string;
@@ -55,6 +60,10 @@ export default function Chat() {
   const [peerIdInput, setPeerIdInput] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  /** 林币卡片刷新计数(WS 的 coin_* 事件 / 本地领取成功后 +1,驱动卡片重新 GET 终态) */
+  const [coinTick, setCoinTick] = useState(0);
+  /** 林币发送面板:群红包(群聊)/ 转账(私聊) */
+  const [coinSheet, setCoinSheet] = useState<'none' | 'redpack' | 'transfer'>('none');
 
   const keyCache = useRef(new Map<string, Bytes>());
   const lastSeqRef = useRef(0);
@@ -188,6 +197,21 @@ export default function Chat() {
           if (m.type === 'read' && m.roomId === room.id && m.userId !== myIdRef.current) {
             setMessages((prev) => prev.map((p) => (p.seq <= m.lastSeq ? { ...p, read: true } : p)));
           }
+          /**
+           * 林币 v2 实时事件(见 server/SPEC-coins-v2.md):
+           *   coin_transfer     我收到转账(待领取)
+           *   coin_transfer_update  转账状态变化(claimed/expired)
+           *   coin_redpack      群里有人发红包(卡片可能先于 kind=coin 消息到达)
+           *   coin_redpack_claim / coin_redpack_update  剩余份数/终态
+           *   coin_redpack_my_share 我抢到的金额
+           * 处理:卡片刷新计数 +1(让 CoinCard 重新 GET 终态),并拉一次历史兜底补卡片。
+           */
+          const mt = String(m.type);
+          if (mt.startsWith('coin_')) {
+            const rid = (m as { roomId?: string | null }).roomId;
+            setCoinTick((t) => t + 1);
+            if (!rid || rid === room.id) pullNew(room.id, key as Bytes);
+          }
         },
         onClose: () => {
           wsConnectedRef.current = false;
@@ -239,14 +263,21 @@ export default function Chat() {
   const decodeChatMsg = async (key: Bytes, m: ChatMsg, roomId: string, myId: number): Promise<DecryptedMsg> => {
     const raw = await decryptMessage(key, { iv: m.iv, ct: m.cipher }, roomId, m.seq, m.ts);
     const body = decodeMessageBody(raw);
+    // server chat.ts 白名单:msg / attachment / coin(coin 的密文体是卡片 JSON)
+    const rawKind = String(m.kind || 'msg');
+    const kind: DecryptedMsg['kind'] = rawKind === 'attachment' ? 'attachment' : rawKind === 'coin' ? 'coin' : 'msg';
     const base: DecryptedMsg = {
       id: m.id, seq: m.seq, mine: m.senderId === myId, senderId: m.senderId, ts: m.ts,
-      kind: m.kind === 'attachment' ? 'attachment' : 'msg',
+      kind,
       text: body.t || '',
       read: m.senderId !== myId ? true : undefined,
       iv: m.iv, cipher: m.cipher, meta: m.meta ?? undefined,
     };
     if (body.f) base.att = { attId: body.f.attId || '', name: body.f.name, size: body.f.size, mime: body.f.mime };
+    if (kind === 'coin') {
+      const card = parseCoinCard(body.c);
+      if (card) base.coin = card;
+    }
     return base;
   };
 
@@ -398,6 +429,53 @@ export default function Chat() {
       alert('附件发送失败:' + (e as Error).message);
     }
     setSending(false);
+  };
+
+  /**
+   * 发送林币卡片消息(kind=coin,E2EE 同通道):密文体为卡片 JSON
+   *   转账 {c:'transfer',id,from,to,amount,note,status}
+   *   红包 {c:'redpack',id,amount,count,note,senderId}
+   * seq 冲突重试策略与文本/附件一致(409 用服务端期望序号对齐后重加密)。
+   */
+  const sendCoinCard = async (card: CoinCardData) => {
+    if (!active) return;
+    const key = keyCache.current.get(active.id);
+    if (!key) { alert('会话密钥未就绪,请重新打开会话'); return; }
+    const body = JSON.stringify(card);
+    const ts = Date.now();
+    setSending(true);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetSeq = lastSeqRef.current + 1;
+        const enc = await encryptMessage(key, body, active.id, targetSeq, ts);
+        try {
+          const resp = await coinMsgApi.send(active.id, { iv: enc.iv, cipher: enc.ct, seq: targetSeq, ts }, token);
+          lastSeqRef.current = resp.seq;
+          const mine: DecryptedMsg = {
+            id: resp.id, seq: resp.seq, mine: true, senderId: myIdRef.current, ts: resp.ts,
+            kind: 'coin', text: '', coin: card, read: true,
+          };
+          setMessages((prev) => {
+            const seen = new Set(prev.map((p) => p.seq));
+            return seen.has(resp.seq) ? prev : [...prev, mine].sort((a, b) => a.seq - b.seq);
+          });
+          chatApi.read(active.id, resp.seq, token).catch(() => {});
+          refreshRooms();
+          setCoinTick((t) => t + 1);
+          break;
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409 && typeof e.data?.seq === 'number') {
+            lastSeqRef.current = (e.data.seq as number) - 1;
+            continue;
+          }
+          throw e;
+        }
+      }
+    } catch (e) {
+      alert('林币卡片发送失败:' + ((e as Error).message || '未知错误'));
+    } finally {
+      setSending(false);
+    }
   };
 
   /** 下载并解密附件 */
@@ -578,6 +656,12 @@ export default function Chat() {
     return other ? `用户 #${other}` : '会话';
   };
 
+  /** 私聊里的对方 userId(林币转账卡片的收款人) */
+  const dmPeerId =
+    active && active.type === 'dm'
+      ? active.memberIds.find((id) => id !== myIdRef.current)
+      : undefined;
+
   return (
     <div className="chat-page">
       {/* 会话列表 */}
@@ -632,6 +716,27 @@ export default function Chat() {
             {active.type === 'group' && (
               <button className="btn btn-small" onClick={() => setShowMembers(true)} title="群成员">成员</button>
             )}
+            {/* 林币 v2:群聊发红包 / 私聊转账(都会在聊天里落一张 kind=coin 卡片) */}
+            {active.type === 'group' && (
+              <button
+                className="btn btn-small"
+                style={{ background: '#fa5151', borderColor: '#fa5151', color: '#fff' }}
+                onClick={() => setCoinSheet('redpack')}
+                title="发林币群红包"
+              >
+                🧧
+              </button>
+            )}
+            {active.type === 'dm' && dmPeerId !== undefined && (
+              <button
+                className="btn btn-small"
+                style={{ background: '#ff9f0a', borderColor: '#ff9f0a', color: '#fff' }}
+                onClick={() => setCoinSheet('transfer')}
+                title="林币转账(挂起式,对方领取才入账)"
+              >
+                💸
+              </button>
+            )}
           </div>
           {err && <div className="error" style={{ padding: '8px 0' }}>{err}</div>}
           <div className="msg-list" ref={listRef}>
@@ -639,14 +744,22 @@ export default function Chat() {
             {messages.map((m) => (
               <div
                 key={m.id}
-                className={`msg ${m.mine ? 'own' : 'other'} ${m.kind === 'attachment' ? 'attachment' : ''}`}
+                className={`msg ${m.mine ? 'own' : 'other'} ${m.kind === 'attachment' ? 'attachment' : ''} ${m.kind === 'coin' ? 'coin' : ''}`}
                 onContextMenu={(e) => { e.preventDefault(); setSheetMsg(m); }}
                 onTouchStart={() => startLongPress(m)}
                 onTouchEnd={cancelLongPress}
                 onTouchMove={cancelLongPress}
               >
                 {!m.mine && <div className="sender">用户 #{m.senderId}</div>}
-                {m.kind === 'attachment' && m.att ? (
+                {m.kind === 'coin' && m.coin ? (
+                  /* 林币卡片(橙色转账 / 红色红包):自带领取按钮与终态置灰 */
+                  <CoinCard
+                    card={m.coin}
+                    myId={myIdRef.current}
+                    token={token}
+                    refreshTick={coinTick}
+                  />
+                ) : m.kind === 'attachment' && m.att ? (
                   <div className="bubble">
                     <div className="attach-chip">
                       {m.att.mime.startsWith('audio/')
@@ -721,6 +834,18 @@ export default function Chat() {
               meta: forwardMsg?.meta,
             }}
             onClose={() => setForwardMsg(null)}
+          />
+
+          {/* 林币:发群红包 / 转账 → 成功后由聊天页加密成 kind=coin 卡片消息 */}
+          <CoinSendSheet
+            open={coinSheet !== 'none'}
+            mode={coinSheet === 'transfer' ? 'transfer' : 'redpack'}
+            roomId={active.id}
+            peerId={dmPeerId}
+            myId={myIdRef.current}
+            token={token}
+            onClose={() => setCoinSheet('none')}
+            onSent={sendCoinCard}
           />
 
           {/* 群成员管理(对应 iOS MemberManageView) */}

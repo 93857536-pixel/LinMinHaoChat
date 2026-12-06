@@ -97,10 +97,12 @@ enum MessageCrypto {
     }
 
     struct DecodedBody {
-        var text: String?
-        var attachment: AttachmentMeta?
+        var text: String? = nil
+        var attachment: AttachmentMeta? = nil
         /// 被引用消息的文本预览(引用回复)
-        var quote: String?
+        var quote: String? = nil
+        /// 林币卡片(转账/红包)
+        var coin: CoinCardInfo? = nil
     }
 
     struct AttachmentMeta: Codable {
@@ -113,7 +115,11 @@ enum MessageCrypto {
     static func decodeMessageBody(raw: String) -> DecodedBody {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return DecodedBody(text: raw, attachment: nil)
+            return DecodedBody(text: raw)
+        }
+        // 林币卡片: {"c":"transfer"|"redpack",...}(优先于 t/f 解析)
+        if let coin = CoinCardInfo.parse(obj) {
+            return DecodedBody(text: coin.previewText, coin: coin)
         }
         // 引用回复: q.t 为被引用文本
         var quote: String?
@@ -127,6 +133,29 @@ enum MessageCrypto {
             }
         }
         return DecodedBody(text: nil, attachment: nil, quote: quote)
+    }
+
+    /// 林币卡片密文体(与 web 端 encodeCoinCard 一致):
+    /// 转账 `{"c":"transfer","id":12,"amount":100,"note":"...","from":3}`
+    /// 红包 `{"c":"redpack","id":56,"amount":88,"count":3,"note":"...","senderId":3}`
+    static func encodeCoinCard(_ info: CoinCardInfo) -> String {
+        var obj: [String: Any] = [
+            "c": info.card.rawValue,
+            "id": info.id,
+            "amount": info.amount,
+        ]
+        if let note = info.note, !note.isEmpty { obj["note"] = note }
+        if info.isTransfer {
+            if let from = info.fromId { obj["from"] = from }
+        } else {
+            obj["count"] = info.count ?? 1
+            if let sender = info.fromId { obj["senderId"] = sender }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let s = String(data: data, encoding: .utf8) else {
+            return "{\"c\":\"\(info.card.rawValue)\",\"id\":\(info.id),\"amount\":\(info.amount)}"
+        }
+        return s
     }
 
     /// 附件加密(自描述格式 iv||ct||tag;info=`lmh-att-v1:<roomId>:<ts>`,AAD=`<roomId>:<ts>`)。

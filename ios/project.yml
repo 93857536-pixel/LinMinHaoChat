@@ -47,7 +47,7 @@ targets:
       properties:
         CFBundleDisplayName: LinMinHao Chat
         CFBundleShortVersionString: "1.9"
-        CFBundleVersion: "33"
+        CFBundleVersion: "34"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

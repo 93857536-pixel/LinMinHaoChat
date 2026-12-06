@@ -8,7 +8,25 @@ export type WsMsg =
   | { type: 'subscribed'; roomId: string }
   | { type: 'pong'; t: number }
   | { type: 'hello'; serverTime: number }
-  | { type: 'error'; error: string };
+  | { type: 'error'; error: string }
+  /* ---- 林币 v2(见 server/SPEC-coins-v2.md「WS 事件总表」)---- */
+  | {
+      type: 'coin_transfer';
+      roomId?: string | null;
+      transfer: { id: number; from: number; to: number; amount: number; note: string | null; status: string; expiresAt: number };
+    }
+  | { type: 'coin_transfer_update'; roomId?: string | null; transfer: { id: number; status: string } }
+  | {
+      type: 'coin_redpack';
+      roomId?: string;
+      rp: {
+        id: number; roomId: string; senderId: number; senderNick: string; amount: number; count: number;
+        remainAmount: number; remainCount: number; status: string; note: string | null; expiresAt: number;
+      };
+    }
+  | { type: 'coin_redpack_claim'; rpId: number; remainCount: number; lastClaimerId: number; roomId?: string }
+  | { type: 'coin_redpack_update'; rpId: number; status: 'refunded' | 'finished'; roomId?: string }
+  | { type: 'coin_redpack_my_share'; rpId: number; amount: number };
 
 export interface WsClientOptions {
   onMessage: (m: WsMsg) => void;
