@@ -247,7 +247,44 @@ CREATE TABLE IF NOT EXISTS coin_codes (
   used_at     INTEGER,
   note        TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_coin_codes_used ON coin_codes(used_by);`);
+CREATE INDEX IF NOT EXISTS idx_coin_codes_used ON coin_codes(used_by);
+-- 林币 v2:转账挂起态 + 群红包(对齐 SPEC-coins-v2.md)
+CREATE TABLE IF NOT EXISTS coin_transfers (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_user   INTEGER NOT NULL,
+  to_user     INTEGER NOT NULL,
+  amount      INTEGER NOT NULL,
+  note        TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending',
+  expires_at  INTEGER NOT NULL,
+  claimed_at  INTEGER,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coin_transfers_to ON coin_transfers(to_user, status);
+CREATE INDEX IF NOT EXISTS idx_coin_transfers_status ON coin_transfers(status, expires_at);
+CREATE TABLE IF NOT EXISTS coin_redpack (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_id      TEXT NOT NULL,
+  sender_id    INTEGER NOT NULL,
+  total_amount INTEGER NOT NULL,
+  total_count  INTEGER NOT NULL,
+  remain_amount INTEGER NOT NULL,
+  remain_count INTEGER NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'active',
+  is_random    INTEGER NOT NULL DEFAULT 1,
+  note         TEXT,
+  expires_at   INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coin_redpack_room ON coin_redpack(room_id, status);
+CREATE TABLE IF NOT EXISTS coin_redpack_claims (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  rp_id     INTEGER NOT NULL,
+  user_id   INTEGER NOT NULL,
+  amount    INTEGER NOT NULL,
+  ts        INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rpack_claim_uq ON coin_redpack_claims(rp_id, user_id);`);
   for (const def of [
     'coins INTEGER NOT NULL DEFAULT 0',
     'coins_updated_at INTEGER',

@@ -210,7 +210,7 @@ chatRouter.post('/rooms/:id/messages', (req, res) => {
   if (typeof cipher !== 'string' || cipher.length < 8 || cipher.length > config.maxBodyBytes) {
     return res.status(400).json({ error: 'bad_cipher' });
   }
-  const k = kind === 'attachment' ? 'attachment' : 'msg';
+  const k = kind === 'attachment' ? 'attachment' : kind === 'coin' ? 'coin' : 'msg';
   const metaEnc = typeof meta === 'string' && meta.length <= 1024 ? meta : null;
 
   // 使用客户端加密时的时间戳作为 AAD 的一部分(接收方用同一 ts 解密);校验合理性防滥用
@@ -325,10 +325,11 @@ chatRouter.post('/rooms/:id/forward', (req, res) => {
   const aad = `${targetRoomId}:${expectedSeq}:${now}`;
   
   db.prepare('INSERT INTO messages (id, room_id, kind, seq, sender_user_id, cipher_path, iv, aad, meta_enc, ts) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(id, targetRoomId, kind || 'msg', expectedSeq, req.user!.id, rel, iv, aad, metaEnc, now);
+    .run(id, targetRoomId, kind === 'attachment' ? 'attachment' : kind === 'coin' ? 'coin' : 'msg', expectedSeq, req.user!.id, rel, iv, aad, metaEnc, now);
   
   broadcast(targetRoomId, {
-    type: 'msg', roomId: targetRoomId, seq: expectedSeq, id, senderId: req.user!.id, ts: now, kind: kind || 'msg',
+    type: 'msg', roomId: targetRoomId, seq: expectedSeq, id, senderId: req.user!.id, ts: now,
+    kind: kind === 'attachment' ? 'attachment' : kind === 'coin' ? 'coin' : 'msg',
   });
   
   logger.info('msg_forwarded', { from: srcRoomId, to: targetRoomId, msgId: sourceMsgId, seq: expectedSeq });

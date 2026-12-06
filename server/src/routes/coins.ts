@@ -1,25 +1,46 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { db } from '../db.js';
-import { randomToken } from '../crypto-util.js';
 import { rateLimit, clientIp } from '../ratelimit.js';
 import { authRequired, adminAuth } from '../middleware.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
+import { notifyUserCoins, broadcastCoinsRoom } from '../ws.js';
 
 /**
  * 林币(LMH Coins)—— App 内专属虚拟货币:
  * - 余额(users.coins)+ 全量流水(coin_ledger,审计),所有变动走 SQLite 事务原子记账
- * - 好友互转:POST /transfer(原子双写,行级余额校验,余额不足 402 insufficient)
+ * - 好友互转 v2(微信式):付款后钱挂起(pending),对方点「领取」才入账;24h 未领原路退回
+ *   (sweep 每分钟 + 领取/列表懒判双保险)。接口: POST /transfer, GET /transfers/pending,
+ *   POST /transfers/:id/claim, GET /transfers/:id
+ * - 群红包 v2: POST /redpack/send, POST /redpack/:id/claim, GET /redpack/:id
+ *   72h 未领光自动退回发主;sweep 兜底
  * - 充值:POST /redeem(充值码)。充值码由管理员签发(admin/codes),对账后发放;
  *   外部收款(微信/支付宝/银行卡)走人工对账 → 管理员 grant/发码,接口层预留 channel 字段,
  *   将来接官方商户 API 时客户端零改动。
  * - 新注册用户赠送 COIN_WELCOME(默认 100)
- * 安全:转账限流 10次/分;兑换限流 5次/分;管理员端点 adminAuth + 审计日志。
+ * 安全:转账限流 10次/分;领取 20次/分;红包发 5次/分、抢 30次/分;兑换限流 5次/分;管理员端点 adminAuth + 审计日志。
+ * 设计契约: server/SPEC-coins-v2.md
  */
 export const coinsRouter = Router();
 
 const CHANNELS = ['wechat', 'alipay', 'bank', 'manual'] as const;
 type Channel = (typeof CHANNELS)[number];
+
+/** 转账挂起时长(微信为 24h) */
+const TRANSFER_TTL_MS = 24 * 3_600_000;
+/** 红包超时时长(微信为 72h) */
+const REDPACK_TTL_MS = 72 * 3_600_000;
+
+/**
+ * 安全码本生成:只用 0-9A-F(十六进制大写)。
+ * ⚠️ 不能用 randomToken(base64url 含 '-'/'_' 两种非法字符,大写后 ≈27% 概率含
+ * '-' 或 '_' → 撞客户端 /^[A-Z0-9]{8,32}$/ 兑换 400 bad_code 间歇失败)。
+ * 码本必须落在纯 A-Z0-9 字符集内,任何 base32/base64 变体都有同样风险。
+ */
+function safeCodeChars(n: number): string {
+  return crypto.randomBytes(n).toString('hex').toUpperCase();
+}
 
 function userRow(id: number) {
   return db.prepare('SELECT coins, banned FROM users WHERE id=?').get(id) as
@@ -48,7 +69,47 @@ function postLedger(
   return tx();
 }
 
-/* ---------------- 用户端 ---------------- */
+/** 用户昵称(卡片/列表展示用;无昵称回退 handle,再回退 账号N) */
+function userNick(id: number): string {
+  const u = db.prepare('SELECT nickname, handle FROM users WHERE id=?').get(id) as
+    | { nickname: string | null; handle: string | null } | undefined;
+  return u ? (u.nickname || u.handle || `账号${id}`) : `账号${id}`;
+}
+
+/** 查询某对账号间是否已有 dm 房间(转账卡片要插进聊天) */
+function dmRoomFor(a: number, b: number): string | null {
+  const row = db.prepare(
+    `SELECT r.id FROM rooms r
+     JOIN room_members x ON x.room_id=r.id AND x.user_id=?
+     JOIN room_members y ON y.room_id=r.id AND y.user_id=?
+     WHERE r.type='dm' AND (SELECT COUNT(*) FROM room_members WHERE room_id=r.id)=2`
+  ).get(a, b) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+/** 转账懒判:已过期 pending → 事务翻 expired + 退回发主。返回新状态。 */
+function expireTransferIfDue(t: { id: number; status: string; expires_at: number; amount: number; from_user: number; to_user: number }): string {
+  if (t.status !== 'pending') return t.status;
+  if (t.expires_at >= Date.now()) return t.status;
+  const tx = db.transaction(() => {
+    const r = db.prepare("UPDATE coin_transfers SET status='expired' WHERE id=? AND status='pending'")
+      .run(t.id);
+    if (r.changes === 0) return null; // 并发已翻态,不重复退
+    const u = db.prepare('SELECT coins FROM users WHERE id=?').get(t.from_user) as { coins: number };
+    const next = u.coins + t.amount;
+    db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(next, Date.now(), t.from_user);
+    db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+      .run(t.from_user, t.amount, next, 'transfer_refund', t.id, `转账#${t.id} 超时退回`, Date.now());
+    return 'expired' as const;
+  });
+  const s = tx();
+  if (s === 'expired') {
+    logger.info('coin_transfer_expired', { id: t.id, by: t.from_user, amount: t.amount });
+    notifyUserCoins(t.from_user, { type: 'coin_transfer_update', transfer: { id: t.id, status: 'expired' } });
+    notifyUserCoins(t.to_user, { type: 'coin_transfer_update', transfer: { id: t.id, status: 'expired' } });
+  }
+  return s ?? t.status;
+}
 
 coinsRouter.use(authRequired);
 
@@ -81,7 +142,15 @@ coinsRouter.get('/transactions', (req, res) => {
   });
 });
 
-/** 林币转账(好友或任意登录用户;原子双写) */
+/** 房间成员校验(红包用) */
+function isMemberOfRoom(roomId: string, userId: number): boolean {
+  return !!db.prepare('SELECT 1 FROM room_members WHERE room_id=? AND user_id=?').get(roomId, userId);
+}
+
+/**
+ * 林币转账 v2(微信式挂起):扣发起方余额 → pending 记录(24h),
+ * 对方点「领取」才入账;未领由 sweep/懒判原路退回。
+ */
 coinsRouter.post('/transfer', (req, res) => {
   const me = req.user!.id;
   const to = Number(req.body?.toUserId);
@@ -100,33 +169,336 @@ coinsRouter.post('/transfer', (req, res) => {
   const rl = rateLimit(`coin:xfer:${me}`, 10, 60_000, 300_000);
   if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
 
-  const tx = db.transaction(() => {
-    // 行级校验:扣减方余额必须够(并发下靠事务 + 唯一行更新保证)
+  const now = Date.now();
+  const transferId = db.transaction(() => {
     const meRow = db.prepare('SELECT coins FROM users WHERE id=?').get(me) as { coins: number };
     if (meRow.coins < amount) throw Object.assign(new Error('insufficient'), { status: 402 });
-    db.prepare('UPDATE users SET coins=coins-?, coins_updated_at=? WHERE id=?').run(amount, Date.now(), me);
-    db.prepare('UPDATE users SET coins=coins+?, coins_updated_at=? WHERE id=?').run(amount, Date.now(), to);
-    const fromBal = meRow.coins - amount;
-    const toBalRow = db.prepare('SELECT coins FROM users WHERE id=?').get(to) as { coins: number };
+    db.prepare('UPDATE users SET coins=coins-?, coins_updated_at=? WHERE id=?').run(amount, now, me);
     db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
-      .run(me, -amount, fromBal, 'transfer_out', to, note, Date.now());
-    db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
-      .run(to, amount, toBalRow.coins, 'transfer_in', me, note, Date.now());
-  });
+      .run(me, -amount, meRow.coins - amount, 'transfer_hold', to, note, now);
+    const ins = db.prepare(
+      "INSERT INTO coin_transfers (from_user, to_user, amount, note, status, expires_at, created_at) VALUES (?,?,?,?,?,?,?)"
+    );
+    const r = ins.run(me, to, amount, note, 'pending', now + TRANSFER_TTL_MS, now);
+    return Number(r.lastInsertRowid);
+  })();
 
+  const expiresAt = now + TRANSFER_TTL_MS;
+  const roomId = dmRoomFor(me, to);
+  logger.info('coin_transfer_held', { by: me, to, amount, transferId, roomId });
+  notifyUserCoins(to, {
+    type: 'coin_transfer',
+    roomId,
+    transfer: { id: transferId, from: me, to, amount, note, status: 'pending', expiresAt },
+  });
+  if (roomId) {
+    broadcastCoinsRoom(roomId, {
+      type: 'coin_transfer',
+      roomId,
+      transfer: { id: transferId, from: me, to, amount, note, status: 'pending', expiresAt },
+    });
+  }
+  res.json({
+    ok: true,
+    transferId,
+    status: 'pending',
+    fromBalance: userRow(me)!.coins,
+    toBalance: target.coins, // 挂起期间对方余额未变
+    expiresAt,
+    roomId,
+  });
+});
+
+/** 我收到的待领取转账(懒判:过期的当场翻 expired 并退回,列表只返回仍 pending 的) */
+coinsRouter.get('/transfers/pending', (req, res) => {
+  const me = req.user!.id;
+  const rows = db.prepare(
+    "SELECT id, from_user, amount, note, status, expires_at FROM coin_transfers WHERE to_user=? ORDER BY id DESC LIMIT 50"
+  ).all(me) as {
+    id: number; from_user: number; amount: number; note: string | null; status: string; expires_at: number;
+  }[];
+  const out: unknown[] = [];
+  for (const r of rows) {
+    const status = expireTransferIfDue({
+      id: r.id, status: r.status, expires_at: r.expires_at,
+      amount: r.amount, from_user: r.from_user, to_user: me,
+    });
+    if (status === 'pending') {
+      out.push({
+        id: r.id, from: r.from_user, fromNick: userNick(r.from_user),
+        amount: r.amount, note: r.note, status,
+        expiresAt: r.expires_at,
+      });
+    }
+  }
+  res.json({ ok: true, transfers: out });
+});
+
+/** 查询单笔转账(本人=发起或收款方;卡片终态刷新用) */
+coinsRouter.get('/transfers/:id', (req, res) => {
+  const me = req.user!.id;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'bad_id' });
+  const r = db.prepare(
+    'SELECT id, from_user, to_user, amount, note, status, expires_at, claimed_at, created_at FROM coin_transfers WHERE id=?'
+  ).get(id) as
+    | {
+      id: number; from_user: number; to_user: number; amount: number; note: string | null;
+      status: string; expires_at: number; claimed_at: number | null; created_at: number;
+    }
+    | undefined;
+  if (!r) return res.status(404).json({ error: 'not_found' });
+  if (r.from_user !== me && r.to_user !== me) return res.status(403).json({ error: 'forbidden' });
+  const status = expireTransferIfDue({
+    id: r.id, status: r.status, expires_at: r.expires_at,
+    amount: r.amount, from_user: r.from_user, to_user: r.to_user,
+  });
+  res.json({
+    ok: true,
+    transfer: {
+      id: r.id, from: r.from_user, fromNick: userNick(r.from_user),
+      to: r.to_user, toNick: userNick(r.to_user),
+      amount: r.amount, note: r.note, status,
+      expiresAt: r.expires_at, claimedAt: r.claimed_at,
+      mine: r.from_user === me,
+    },
+  });
+});
+
+/** 领取转账(仅收款方;过期/重复领 409) */
+coinsRouter.post('/transfers/:id/claim', (req, res) => {
+  const me = req.user!.id;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'bad_id' });
+  const rl = rateLimit(`coin:claim:${me}`, 20, 60_000, 300_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
+
+  const now = Date.now();
   try {
-    tx();
+    const result = db.transaction(() => {
+      const r = db.prepare('SELECT * FROM coin_transfers WHERE id=?').get(id) as
+        | {
+            id: number; from_user: number; to_user: number; amount: number;
+            status: string; expires_at: number; note: string | null;
+          }
+        | undefined;
+      if (!r) throw Object.assign(new Error('not_found'), { status: 404 });
+      if (r.to_user !== me) throw Object.assign(new Error('forbidden'), { status: 403 });
+      if (r.status === 'pending' && r.expires_at < now) {
+        const u = expireTransferIfDue({
+          id: r.id, status: r.status, expires_at: r.expires_at,
+          amount: r.amount, from_user: r.from_user, to_user: me,
+        });
+        if (u === 'expired') throw Object.assign(new Error('expired'), { status: 409 });
+      }
+      if (r.status !== 'pending') throw Object.assign(new Error('already_claimed'), { status: 409 });
+      const flip = db.prepare("UPDATE coin_transfers SET status='claimed', claimed_at=? WHERE id=? AND status='pending'")
+        .run(now, r.id);
+      if (flip.changes === 0) throw Object.assign(new Error('already_claimed'), { status: 409 });
+      const u = db.prepare('SELECT coins FROM users WHERE id=?').get(me) as { coins: number };
+      const next = u.coins + r.amount;
+      db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(next, now, me);
+      db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+        .run(me, r.amount, next, 'transfer_in', r.id, r.note, now);
+      const fu = db.prepare('SELECT coins FROM users WHERE id=?').get(r.from_user) as { coins: number };
+      db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+        .run(r.from_user, 0, fu.coins, 'transfer_settled', r.id, `转账#${r.id} 已领取`, now);
+      return { amount: r.amount, balance: next, from: r.from_user };
+    })();
+    logger.info('coin_transfer_claimed', { id, by: me, amount: result.amount });
+    notifyUserCoins(result.from, { type: 'coin_transfer_update', transfer: { id, status: 'claimed' } });
+    res.json({ ok: true, amount: result.amount, balance: result.balance, fromNick: userNick(result.from) });
+  } catch (e) {
+    const err = e as { status?: number; message?: string };
+    if (err.status) return res.status(err.status).json({ error: err.message! });
+    logger.error('coin_transfer_claim_failed', { id, by: me, message: err.message });
+    return res.status(500).json({ error: 'internal_error' });
+  }
+});
+
+/* ---------------- 群红包 v2 ---------------- */
+
+function redpackView(r: {
+  id: number; room_id: string; sender_id: number; total_amount: number; total_count: number;
+  remain_amount: number; remain_count: number; status: string; note: string | null; expires_at: number;
+}) {
+  return {
+    id: r.id, roomId: r.room_id, senderId: r.sender_id, senderNick: userNick(r.sender_id),
+    amount: r.total_amount, count: r.total_count,
+    remainAmount: r.remain_amount, remainCount: r.remain_count,
+    status: r.status, note: r.note, expiresAt: r.expires_at,
+  };
+}
+
+/** 发群红包(群成员;金额 >= 份数,每人至少 1 币) */
+coinsRouter.post('/redpack/send', (req, res) => {
+  const me = req.user!.id;
+  const roomId = String(req.body?.roomId || '');
+  const totalAmount = Number(req.body?.totalAmount);
+  const totalCount = Number(req.body?.totalCount);
+  const isRandom = req.body?.isRandom === false ? 0 : 1;
+  const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 64) : null;
+  if (!roomId) return res.status(400).json({ error: 'bad_room' });
+  if (!isMemberOfRoom(roomId, me)) return res.status(404).json({ error: 'not_member' });
+  if (!Number.isInteger(totalAmount) || totalAmount < 1 || totalAmount > 100_000_000) {
+    return res.status(400).json({ error: 'bad_amount' });
+  }
+  if (!Number.isInteger(totalCount) || totalCount < 1 || totalCount > 100) {
+    return res.status(400).json({ error: 'bad_count' });
+  }
+  if (totalAmount < totalCount) return res.status(400).json({ error: 'amount_less_than_count' });
+
+  const memberCount = (db.prepare('SELECT COUNT(*) AS c FROM room_members WHERE room_id=?').get(roomId) as { c: number }).c;
+  if (totalCount > memberCount - 1) return res.status(400).json({ error: 'too_many_claims' });
+
+  const rl = rateLimit(`coin:rp:${me}`, 5, 60_000, 300_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
+
+  const now = Date.now();
+  let rp: {
+    id: number; room_id: string; sender_id: number; total_amount: number; total_count: number;
+    remain_amount: number; remain_count: number; status: string; note: string | null; expires_at: number;
+  };
+  try {
+    const rpid = db.transaction(() => {
+      const u = db.prepare('SELECT coins FROM users WHERE id=?').get(me) as { coins: number };
+      if (u.coins < totalAmount) throw Object.assign(new Error('insufficient'), { status: 402 });
+      db.prepare('UPDATE users SET coins=coins-?, coins_updated_at=? WHERE id=?').run(totalAmount, now, me);
+      db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+        .run(me, -totalAmount, u.coins - totalAmount, 'redpack_sent', null, note, now);
+      const ins = db.prepare(
+        'INSERT INTO coin_redpack (room_id, sender_id, total_amount, total_count, remain_amount, remain_count, is_random, note, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)'
+      );
+      const rr = ins.run(roomId, me, totalAmount, totalCount, totalAmount, totalCount, isRandom, note, now + REDPACK_TTL_MS, now);
+      return Number(rr.lastInsertRowid);
+    })();
+    rp = db.prepare('SELECT * FROM coin_redpack WHERE id=?').get(rpid) as typeof rp;
   } catch (e) {
     const err = e as { status?: number; message?: string };
     if (err.status === 402) return res.status(402).json({ error: 'insufficient' });
-    logger.error('coin_transfer_failed', { by: me, to, amount, message: err.message });
+    logger.error('coin_redpack_send_failed', { by: me, roomId, message: (e as Error).message });
     return res.status(500).json({ error: 'internal_error' });
   }
 
-  logger.info('coin_transferred', { by: me, to, amount });
-  const meNow = userRow(me)!;
-  res.json({ ok: true, fromBalance: meNow.coins, toBalance: userRow(to)!.coins });
+  logger.info('coin_redpack_sent', { by: me, roomId, amount: totalAmount, count: totalCount, rpId: rp.id });
+  broadcastCoinsRoom(roomId, { type: 'coin_redpack', rp: redpackView(rp) });
+  res.json({ ok: true, rp: redpackView(rp) });
 });
+
+/** 抢红包(群成员、非发主、每人一次;随机拆分服务端权威) */
+coinsRouter.post('/redpack/:id/claim', (req, res) => {
+  const me = req.user!.id;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'bad_id' });
+  const rl = rateLimit(`coin:rpclaim:${me}`, 30, 60_000, 300_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
+
+  const now = Date.now();
+  try {
+    const r = db.transaction(() => {
+      const rp = db.prepare('SELECT * FROM coin_redpack WHERE id=?').get(id) as
+        | {
+            id: number; room_id: string; sender_id: number; total_amount: number; total_count: number;
+            remain_amount: number; remain_count: number; status: string; is_random: number; expires_at: number;
+          }
+        | undefined;
+      if (!rp) throw Object.assign(new Error('not_found'), { status: 404 });
+      if (rp.sender_id === me) throw Object.assign(new Error('sender'), { status: 403 });
+      if (rp.status === 'refunded') throw Object.assign(new Error('expired'), { status: 409 });
+      if (rp.status === 'finished' || rp.remain_count <= 0) throw Object.assign(new Error('finished'), { status: 409 });
+      if (rp.remain_count > 0 && rp.expires_at < now) {
+        expireRedpackIfDue(rp);
+        throw Object.assign(new Error('expired'), { status: 409 });
+      }
+      if (!isMemberOfRoom(rp.room_id, me)) throw Object.assign(new Error('not_member'), { status: 403 });
+      // 随机拆分:末份拿余额;前份在 [1, 2*remain/remainCount] 内(经典微信算法,服务端权威)
+      let share: number;
+      if (rp.remain_count === 1) {
+        share = rp.remain_amount;
+      } else if (!rp.is_random) {
+        share = Math.floor(rp.remain_amount / rp.remain_count);
+      } else {
+        const cap = Math.max(1, Math.floor((2 * rp.remain_amount) / rp.remain_count));
+        share = 1 + Math.floor(Math.random() * cap);
+        if (share > rp.remain_amount) share = rp.remain_amount;
+      }
+      const insClaim = db.prepare('INSERT INTO coin_redpack_claims (rp_id, user_id, amount, ts) VALUES (?,?,?,?)');
+      const cr = insClaim.run(rp.id, me, share, now);
+      if (cr.changes === 0) throw Object.assign(new Error('already_claimed'), { status: 409 });
+      db.prepare(
+        "UPDATE coin_redpack SET remain_amount=remain_amount-?, remain_count=remain_count-1, status=CASE WHEN remain_count-1=0 THEN 'finished' ELSE status END WHERE id=?"
+      ).run(share, rp.id);
+      const u = db.prepare('SELECT coins FROM users WHERE id=?').get(me) as { coins: number };
+      const next = u.coins + share;
+      db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(next, now, me);
+      db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+        .run(me, share, next, 'redpack_received', rp.id, null, now);
+      const after = db.prepare('SELECT remain_count FROM coin_redpack WHERE id=?').get(rp.id) as { remain_count: number };
+      return { share, remainCount: after.remain_count, roomId: rp.room_id, rpId: rp.id };
+    })();
+
+    logger.info('coin_redpack_claimed', { by: me, rp: id, share: r.share });
+    broadcastCoinsRoom(r.roomId, {
+      type: 'coin_redpack_claim', rpId: r.rpId, remainCount: r.remainCount, lastClaimerId: me, roomId: r.roomId,
+    });
+    // 私发抢到的金额(金额不广播,「手气最佳」由客户端本地算)
+    notifyUserCoins(me, { type: 'coin_redpack_my_share', rpId: r.rpId, amount: r.share });
+    res.json({ ok: true, amount: r.share, remainCount: r.remainCount });
+  } catch (e) {
+    const err = e as { status?: number; message?: string };
+    if (err.status) return res.status(err.status).json({ error: err.message! });
+    logger.error('coin_redpack_claim_failed', { id, by: me, message: (e as Error).message });
+    return res.status(500).json({ error: 'internal_error' });
+  }
+});
+
+/** 查询红包(房间成员;卡片终态刷新) */
+coinsRouter.get('/redpack/:id', (req, res) => {
+  const me = req.user!.id;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'bad_id' });
+  const rp = db.prepare('SELECT * FROM coin_redpack WHERE id=?').get(id) as
+    | {
+        id: number; room_id: string; sender_id: number; total_amount: number; total_count: number;
+        remain_amount: number; remain_count: number; status: string; note: string | null;
+        is_random: number; expires_at: number; created_at: number;
+      }
+    | undefined;
+  if (!rp) return res.status(404).json({ error: 'not_found' });
+  if (!isMemberOfRoom(rp.room_id, me)) return res.status(403).json({ error: 'not_member' });
+  if (rp.status === 'active' && rp.remain_count > 0 && rp.expires_at < Date.now()) {
+    expireRedpackIfDue(rp);
+  }
+  const fresh = db.prepare('SELECT * FROM coin_redpack WHERE id=?').get(rp.id) as typeof rp;
+  const claimed = db.prepare('SELECT COUNT(*) AS c FROM coin_redpack_claims WHERE rp_id=?').get(rp.id) as { c: number };
+  const mine = db.prepare('SELECT amount FROM coin_redpack_claims WHERE rp_id=? AND user_id=?').get(rp.id, me) as
+    | { amount: number }
+    | undefined;
+  res.json({
+    ok: true,
+    rp: { ...redpackView(fresh), isRandom: !!fresh.is_random, claimedCount: claimed.c, myShare: mine?.amount ?? null },
+  });
+});
+
+/** 红包懒判:active 且过期 → refunded + 剩余退回发主 */
+function expireRedpackIfDue(rp: {
+  id: number; room_id: string; sender_id: number; remain_amount: number; remain_count: number;
+  status: string; expires_at: number;
+}): boolean {
+  const r = db.prepare("UPDATE coin_redpack SET status='refunded' WHERE id=? AND status='active'").run(rp.id);
+  if (r.changes === 0) return false;
+  if (rp.remain_amount > 0) {
+    const u = db.prepare('SELECT coins FROM users WHERE id=?').get(rp.sender_id) as { coins: number };
+    const next = u.coins + rp.remain_amount;
+    db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(next, Date.now(), rp.sender_id);
+    db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+      .run(rp.sender_id, rp.remain_amount, next, 'redpack_refund', rp.id, `红包#${rp.id} 超时退回`, Date.now());
+  }
+  logger.info('coin_redpack_expired', { id: rp.id, by: rp.sender_id, refund: rp.remain_amount });
+  broadcastCoinsRoom(rp.room_id, { type: 'coin_redpack_update', rpId: rp.id, status: 'refunded', roomId: rp.room_id });
+  notifyUserCoins(rp.sender_id, { type: 'coin_redpack_update', rpId: rp.id, status: 'refunded', roomId: rp.room_id });
+  return true;
+}
 
 /** 兑换充值码入账 */
 coinsRouter.post('/redeem', (req, res) => {
@@ -183,7 +555,7 @@ coinsRouter.post('/charge', (req, res) => {
   const rl = rateLimit(`coin:charge:${me}`, 5, 60_000);
   if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
 
-  const orderId = `LMH${Date.now().toString(36).toUpperCase()}${randomToken(4).toUpperCase()}`;
+  const orderId = `LMH${Date.now().toString(36).toUpperCase()}${safeCodeChars(4)}`;
   // 充值金额 1:1 折算林币(未来可配汇率)
   db.prepare(
     'INSERT INTO coin_codes (code, amount, created_by, created_at, expires_at, note) VALUES (?,?,?,?,?,?)'
@@ -224,7 +596,7 @@ coinsAdminRouter.post('/codes', (req, res) => {
     return res.status(400).json({ error: 'bad_amount' });
   }
   const ttlDays = Math.min(Math.max(Number(req.body?.ttlDays) || 30, 1), 365);
-  const code = `LMH${randomToken(6).toUpperCase()}`;
+  const code = `LMH${safeCodeChars(6)}`;
   db.prepare('INSERT INTO coin_codes (code, amount, created_by, created_at, expires_at, note) VALUES (?,?,?,?,?,?)')
     .run(code, amount, config.adminUser, Date.now(), Date.now() + ttlDays * 86_400_000,
       note ? `${note} [${channel}]` : `[${channel}]`);

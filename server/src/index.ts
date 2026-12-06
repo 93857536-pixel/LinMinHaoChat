@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { buildApp } from './app.js';
 import { startWs } from './ws.js';
+import { startCoinSweep } from './coins-sweep.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { db } from './db.js';
@@ -11,6 +12,7 @@ import fs from 'node:fs';
 const app = buildApp();
 const server = http.createServer(app);
 startWs(server);
+startCoinSweep();
 
 server.listen(config.port, config.bindHost, () => {
   logger.info('server_started', {

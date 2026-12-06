@@ -141,6 +141,22 @@ export function getOnlineCount(): number {
   return conns.size;
 }
 
+/**
+ * 林币事件推送(转账挂起/领取/红包):发给某用户的全部账号连接(跨房间,
+ * 不限定 roomId——转账可发生在任意两个账号间,红包在群但领取人是房间成员)。
+ * 无在线连接则静默(离线方上线后可通过 REST 拉取 pending 列表补齐)。
+ */
+export function notifyUserCoins(userId: number, payload: unknown): number {
+  const data = JSON.stringify(payload);
+  let sent = 0;
+  for (const [ws, c] of conns) {
+    if (c.kind === 'user' && c.userId === userId && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(data); sent++; } catch { /* ignore */ }
+    }
+  }
+  return sent;
+}
+
 function handleUserMessage(conn: Conn, msg: { type?: string; roomId?: string; [k: string]: unknown }) {
   const roomId = String(msg.roomId || '');
   if (!roomId) return;
@@ -198,6 +214,21 @@ function broadcastPresence(conn: Conn) {
   const { list } = onlineFor(conn.roomId, conn.kind);
   const payload = { type: 'presence', roomId: conn.roomId, online: list };
   broadcastToRoom(conn.kind, conn.roomId, payload);
+}
+
+/**
+ * 林币房间级事件广播(红包发到群/群成员抢/红包状态更新):
+ * 发给某房间的全部账号连接。无在线成员则静默(离线方进房间后拉历史 + REST 刷新卡片终态)。
+ */
+export function broadcastCoinsRoom(roomId: string, payload: unknown): number {
+  const data = JSON.stringify(payload);
+  let sent = 0;
+  for (const [ws, c] of conns) {
+    if (c.kind === 'user' && c.roomId === roomId && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(data); sent++; } catch { /* ignore */ }
+    }
+  }
+  return sent;
 }
 
 /** 返回在线身份列表(不暴露 IP;IP 信息仅用于服务器侧限流与诊断) */
