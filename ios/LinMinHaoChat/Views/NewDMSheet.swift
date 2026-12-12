@@ -227,7 +227,7 @@ struct NewDMSheet: View {
             let peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
             guard !peerKeys.devices.isEmpty else {
                 busyUserId = nil
-                errorMessage = "对方还没有上传公钥(对方需先登录一次)"
+                errorMessage = "对方设备还未同步公钥(对方打开一次 App 即会自动同步),请稍后再试"
                 return
             }
             // 2. 生成交换密钥 + 双向包装

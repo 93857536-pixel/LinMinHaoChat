@@ -149,7 +149,7 @@ export default function ContactsScreen() {
         const me = await ensureIdentityKeys();
         const peerKeys = await keysApi.getUserKeys(target.userId, token);
         if (!peerKeys.devices.length) {
-          setErr('对方还没有上传公钥,暂时无法发起私聊');
+          setErr('对方设备还未同步公钥,请让对方打开一次 App(会自动同步),或升级到最新版后再试');
           return;
         }
         const key = generateSessionKey();

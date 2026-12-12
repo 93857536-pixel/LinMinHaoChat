@@ -152,8 +152,16 @@ enum AuthSession {
                   let sidStr = String(data: sid, encoding: .utf8), sidStr.count >= 16 else {
                 return nil
             }
+            // 系统自动上传公钥:随静默续签附带本机公钥(私钥留 Keychain,E2EE 不破坏),
+            // 服务端幂等 upsert — 老用户/旧设备打开 App 公钥自动补上
+            var body: [String: String] = ["sessionId": sidStr]
+            if let identity = try? IdentityStore.ensure() {
+                body["deviceId"] = identity.deviceId
+                body["ed25519Pub"] = identity.ed25519Pub
+                body["ecdhPub"] = identity.ecdhPub
+            }
             struct R: Decodable { let ok: Bool; let token: String }
-            guard let r: R = try? await APIClient.request("/auth/refresh", body: ["sessionId": sidStr]), r.ok else {
+            guard let r: R = try? await APIClient.request("/auth/refresh", body: body), r.ok else {
                 return nil
             }
             AppState.shared.authToken = r.token

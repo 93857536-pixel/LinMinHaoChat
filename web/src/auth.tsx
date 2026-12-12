@@ -1,6 +1,6 @@
 /** 认证状态(React Context + localStorage 持久化 token) */
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { authApi, refreshAuthToken } from './api';
+import { authApi, keysApi, refreshAuthToken } from './api';
 import { ensureIdentityKeys, hasIdentity, type IdentityKeys } from './crypto/keys';
 
 interface Session {
@@ -66,6 +66,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         }
         if (await hasIdentity()) setIdentity(await ensureIdentityKeys());
+        // 系统自动上传公钥兜底:有登录态即显式补传一次(keys/register 幂等),
+        // 覆盖"JWT 仍有效、静默续签不触发"时老设备公钥缺失的场景
+        const sess = session;
+        if (sess) {
+          try {
+            const ident = await ensureIdentityKeys();
+            await keysApi.register(
+              { deviceId: ident.deviceId, ed25519Pub: ident.ed25519Pub, ecdhPub: ident.ecdhPub },
+              sess.token,
+            );
+          } catch { /* ignore */ }
+        }
       } catch { /* ignore */ }
       if (!cancelled) setLoading(false);
     })();

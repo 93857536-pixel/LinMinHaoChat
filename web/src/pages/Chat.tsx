@@ -446,7 +446,7 @@ export default function Chat() {
     try {
       const me = await ensureIdentityKeys();
       const peerKeys = await keysApi.getUserKeys(peerId, token);
-      if (!peerKeys.devices.length) { setErr('对方还没有上传公钥(对方需先登录一次)'); return; }
+      if (!peerKeys.devices.length) { setErr('对方设备还未同步公钥(对方打开一次 App 即会自动同步),请稍后再试或让对方升级到最新版'); return; }
       const key = generateSessionKey();
       const wrappedKeys: { userId: number; deviceId: string; wrappedKey: string }[] = [];
       // 包装给自己(当前设备)

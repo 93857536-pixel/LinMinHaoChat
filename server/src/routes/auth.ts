@@ -176,7 +176,8 @@ authRouter.post('/refresh', async (req, res) => {
   const ip = clientIp(req);
   const rl = rateLimit(`auth:refresh:${ip}`, 30, 60_000);
   if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
-  const sid = String((req.body || {}).sessionId || '').slice(0, 128);
+  const body = req.body || {};
+  const sid = String(body.sessionId || '').slice(0, 128);
   // 统一 401,不泄露 session 是否存在/是否过期
   if (sid.length < 16) return res.status(401).json({ error: 'unauthorized' });
   const s = db.prepare('SELECT user_id, device, expires_at FROM sessions WHERE id=?').get(sid) as
@@ -191,6 +192,17 @@ authRouter.post('/refresh', async (req, res) => {
   if (u.banned) return res.status(403).json({ error: 'banned' });
   // 滑动续期:每次成功续签把 session 有效期推后 30 天(活跃即不断线)
   db.prepare('UPDATE sessions SET expires_at=? WHERE id=?').run(now + SESSION_TTL_MS, sid);
+  // 系统自动上传公钥:客户端随续签请求附带本机公钥(私钥仍在设备本地,E2EE 不破坏),
+  // 服务端幂等 upsert — 老用户/旧设备只要打开过一次 App,公钥就自动补上,无需手动操作
+  if (typeof body.ed25519Pub === 'string' && typeof body.ecdhPub === 'string'
+      && body.ed25519Pub.length > 0 && body.ecdhPub.length > 0
+      && body.ed25519Pub.length <= 512 && body.ecdhPub.length <= 512) {
+    const dev = String(body.deviceId || s.device || 'default').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'default';
+    db.prepare(
+      `INSERT INTO user_keys (user_id, device_id, ed25519_pub, ecdh_pub, created_at) VALUES (?,?,?,?,?)
+       ON CONFLICT(user_id, device_id) DO UPDATE SET ed25519_pub=excluded.ed25519_pub, ecdh_pub=excluded.ecdh_pub`
+    ).run(u.id, dev, body.ed25519Pub, body.ecdhPub, now);
+  }
   const jwt = await signUserJwt(u.id, s.device || 'default');
   logger.info('session_refreshed', { id: u.id, ip });
   res.json({ ok: true, token: jwt, user: { id: u.id, handle: u.handle, nickname: u.nickname ?? u.handle } });

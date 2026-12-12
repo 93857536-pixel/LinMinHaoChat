@@ -3,6 +3,7 @@
 // 运行时基址:Web 端走同源反代('/api');移动端(WebView 壳)由 boot 注入绝对地址。
 // 由主会话统一维护,业务代码不得改动此机制。
 const BASE = (globalThis as unknown as { __LMH_API_BASE__?: string }).__LMH_API_BASE__ || '/api';
+import { ensureIdentityKeys } from './crypto/keys';
 
 export class ApiError extends Error {
   status: number;
@@ -30,10 +31,17 @@ async function silentRefresh(): Promise<string | null> {
       const raw = localStorage.getItem(SESSION_KEY);
       const sid = raw ? (JSON.parse(raw) as { sessionId?: string }).sessionId : undefined;
       if (!sid) return null;
+      // 系统自动上传公钥:随静默续签附带本机公钥(私钥留本地,E2EE 不破坏),
+      // 服务端幂等 upsert — 老用户打开 App 公钥自动补上
+      let id: { deviceId: string; ed25519Pub: string; ecdhPub: string } | null = null;
+      try { id = await ensureIdentityKeys(); } catch { /* ignore */ }
       const res = await fetch(BASE + '/auth/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sid }),
+        body: JSON.stringify({
+          sessionId: sid,
+          ...(id ? { deviceId: id.deviceId, ed25519Pub: id.ed25519Pub, ecdhPub: id.ecdhPub } : {}),
+        }),
       });
       if (!res.ok) return null;
       const j = await res.json();

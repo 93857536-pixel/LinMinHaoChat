@@ -186,6 +186,11 @@ final class AppState: ObservableObject {
                 if let t = authToken, Self.jwtSecondsLeft(t) < 120 {
                     _ = await AuthSession.silentRefresh()
                 }
+                // 系统自动上传公钥:启动即幂等补传一次(keys/register),
+                // 覆盖"JWT 仍有效、静默续签不触发"时老设备公钥缺失的场景
+                if let t = authToken {
+                    try? await KeysAPI.register(token: t)
+                }
                 await refreshProfile()
             }
         }
