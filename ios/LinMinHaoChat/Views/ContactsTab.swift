@@ -14,6 +14,11 @@ struct ContactsTab: View {
     @State private var dmPrefillName = ""
     @State private var showNewDM = false
 
+    // 微信式开聊:点好友行/头像 → 建立(或复用)加密会话 → 直接进聊天页
+    @State private var dmBusyUserId: Int?
+    @State private var dmProgress: String?
+    @State private var dmError: String?
+
     var body: some View {
         NavigationStack {
             List {
@@ -63,21 +68,28 @@ struct ContactsTab: View {
                     Section("常用联系人(本机)") {
                         ForEach(store.contacts) { c in
                             HStack(spacing: 12) {
-                                ChatAvatar(label: c.name, isGroup: false)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(c.name)
-                                    Text("ID \(c.userId)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Menu {
-                                    Button("发起聊天") {
-                                        dmPrefill = String(c.userId)
-                                        dmPrefillName = c.name
-                                        showNewDM = true
+                                Button {
+                                    startChat(userId: c.userId, name: c.name)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ChatAvatar(label: c.name, isGroup: false)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(c.name)
+                                            Text("ID \(c.userId)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer(minLength: 0)
+                                        if dmBusyUserId == c.userId {
+                                            ProgressView().controlSize(.small)
+                                        }
                                     }
-                                    .disabled(!appState.isLoggedIn)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!appState.isLoggedIn || dmBusyUserId != nil)
+
+                                Menu {
                                     Button("删除", role: .destructive) { store.remove(c) }
                                 } label: {
                                     Image(systemName: "ellipsis")
@@ -129,8 +141,9 @@ struct ContactsTab: View {
                 dmPrefillName = ""
             }) {
                 NewDMSheet(prefillUserId: dmPrefill,
-                           autoStartName: dmPrefillName.isEmpty ? nil : dmPrefillName) { _, _ in
-                    // 跳转由宿主的 loadRooms/刷新处理
+                           autoStartName: dmPrefillName.isEmpty ? nil : dmPrefillName) { roomId, _ in
+                    // 微信式:建好会话直接进聊天页
+                    appState.openChat(roomId: roomId)
                 } onRemembered: { uid, name in
                     store.remember(userId: uid, name: name)
                 }
@@ -140,6 +153,57 @@ struct ContactsTab: View {
                 if appState.isLoggedIn { loadFriends() }
             }
             .refreshable { if appState.isLoggedIn { loadFriends() } }
+            .overlay {
+                if let dmProgress {
+                    DMProgressOverlay(text: dmProgress)
+                }
+            }
+            .alert("无法打开会话", isPresented: Binding(
+                get: { dmError != nil },
+                set: { if !$0 { dmError = nil } }
+            )) {
+                Button("好", role: .cancel) { dmError = nil }
+            } message: {
+                Text(dmError ?? "")
+            }
+        }
+    }
+
+    // MARK: - 微信式开聊
+
+    /// 点好友行/头像:已有私聊立刻进;没有则静默建房(等待对方公钥时显示浮层),
+    /// 成功后切到「聊天」Tab 并直接 push 聊天页 —— 全程无 sheet、无 ID 输入。
+    private func startChat(userId: Int, name: String) {
+        guard dmBusyUserId == nil else { return }
+        guard appState.isLoggedIn, let token = appState.authToken else {
+            dmError = "请先在「聊天」页登录后再发起会话"
+            return
+        }
+        guard userId != (appState.userId ?? 0) else {
+            dmError = "不能和自己聊天"
+            return
+        }
+        dmBusyUserId = userId
+        dmProgress = "正在打开与 \(name) 的会话…"
+        Task {
+            defer {
+                dmBusyUserId = nil
+                dmProgress = nil
+            }
+            do {
+                let room = try await DMService.ensureDM(
+                    userId: userId,
+                    displayName: name,
+                    token: token
+                ) { msg in
+                    dmProgress = msg
+                }
+                store.remember(userId: userId, name: name)
+                // 切 Tab + push 会话(由 ChatsTab 消费 pendingRoomId)
+                appState.openChat(roomId: room.id)
+            } catch {
+                dmError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
         }
     }
 
@@ -147,32 +211,45 @@ struct ContactsTab: View {
 
     private func friendRow(_ f: FriendsAPI.Friend) -> some View {
         HStack(spacing: 12) {
-            // 头像 + 用户名:用户自取昵称(nickname)为主,账号 ID 作副标题
-            UserAvatar(userId: f.userId, label: f.displayName, hasAvatar: f.hasAvatar, size: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(f.displayName)
-                    if f.initiator == "theirs" {
-                        Text("TA 加你")
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.accentColor.opacity(0.15))
-                            .foregroundColor(Color.accentColor)
-                            .cornerRadius(5)
+            // 微信式:整行(头像/昵称)可点 → 直接进聊天页,不出任何 sheet
+            Button {
+                startChat(userId: f.userId, name: f.displayName)
+            } label: {
+                HStack(spacing: 12) {
+                    // 头像 + 用户名:用户自取昵称(nickname)为主,账号 ID 作副标题
+                    UserAvatar(userId: f.userId, label: f.displayName, hasAvatar: f.hasAvatar, size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(f.displayName)
+                            if f.initiator == "theirs" {
+                                Text("TA 加你")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .foregroundColor(Color.accentColor)
+                                    .cornerRadius(5)
+                            }
+                        }
+                        Text(friendMaskLine(f))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if dmBusyUserId == f.userId {
+                        ProgressView().controlSize(.small)
                     }
                 }
-                Text(friendMaskLine(f))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(.plain)
+            .disabled(!appState.isLoggedIn || dmBusyUserId != nil)
+
             Menu {
-                Button("发起聊天") {
-                    dmPrefill = String(f.userId)
-                    dmPrefillName = f.displayName
-                    showNewDM = true
+                Button("发消息") {
+                    startChat(userId: f.userId, name: f.displayName)
                 }
+                .disabled(!appState.isLoggedIn)
                 Button("删除好友", role: .destructive) {
                     if let token = appState.authToken {
                         let uid = f.userId

@@ -149,7 +149,7 @@ struct FindFriendsSheet: View {
         }
     }
 
-    /// 一键发起私聊:搜索命中直接 ECDH 建房(无需输数字 ID;私聊幂等,已存在则复用)
+    /// 一键发起私聊:统一走 DMService(已有私聊复用 / 缺公钥自动等 2 分钟),成功后直接进聊天页
     private func startDM(_ u: FriendsAPI.SearchUser) async {
         guard appState.isLoggedIn, let token = appState.authToken else {
             errorText = "聊天:请先登录"
@@ -158,56 +158,18 @@ struct FindFriendsSheet: View {
         busyUserId = u.userId
         defer { busyUserId = nil }
         do {
-            // 对方公钥缺失时自动等待(对方开一次 App 即同步),轮询最多 2 分钟
-            var peerKeys = try await KeysAPI.getUserKeys(u.userId, token: token)
-            var attempts = 0
-            while peerKeys.devices.isEmpty, attempts < 40 {
-                attempts += 1
-                errorText = "聊天:正在等待对方设备同步公钥…(已等 \(attempts * 3)s,对方打开一次 App 即自动同步)"
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                peerKeys = try await KeysAPI.getUserKeys(u.userId, token: token)
-            }
-            guard !peerKeys.devices.isEmpty else {
-                errorText = "聊天:等了 2 分钟仍未拿到对方公钥。请让对方打开一次本 App(会自动上传公钥),再点「聊天」重试"
-                return
-            }
-            guard let myIdentity = IdentityStore.load() else {
-                errorText = "聊天:身份密钥缺失"
-                return
-            }
-            let sessionKey = SessionKeyUtil.generate()
-            var wrappedKeys: [WrappedKeyEntry] = [WrappedKeyEntry(
-                userId: appState.userId ?? 0,
-                deviceId: myIdentity.deviceId,
-                wrappedKey: try IdentityCrypto.wrapSessionKey(
-                    sessionKey: sessionKey,
-                    peerEcdhPubB64: myIdentity.ecdhPub,
-                    myKeys: myIdentity
-                )
-            )]
-            for device in peerKeys.devices {
-                wrappedKeys.append(WrappedKeyEntry(
-                    userId: u.userId,
-                    deviceId: device.device_id,
-                    wrappedKey: try IdentityCrypto.wrapSessionKey(
-                        sessionKey: sessionKey,
-                        peerEcdhPubB64: device.ecdh_pub,
-                        myKeys: myIdentity
-                    )
-                ))
-            }
-            let result = try await ChatAPI.createRoom(
-                type: "dm",
-                memberIds: [u.userId],
-                nameEnc: nil,
-                wrappedKeys: wrappedKeys,
+            let room = try await DMService.ensureDM(
+                userId: u.userId,
+                displayName: u.displayName,
                 token: token
-            )
-            UserDefaults.standard.set(u.displayName, forKey: "lmh.room.label.\(result.room.id)")
-            appState.chatListVersion += 1
+            ) { msg in
+                errorText = "聊天:\(msg)"
+            }
+            errorText = nil
             dismiss()
+            appState.openChat(roomId: room.id)
         } catch {
-            errorText = "聊天失败:\(error.localizedDescription)"
+            errorText = "聊天:\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
         }
     }
 }

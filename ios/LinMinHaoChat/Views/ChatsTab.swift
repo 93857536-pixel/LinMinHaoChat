@@ -134,8 +134,9 @@ struct ChatsTab: View {
             }
         }
         .sheet(isPresented: $showNewDM) {
-            NewDMSheet { _, _ in
-                Task { await vm.loadRooms() }
+            NewDMSheet { roomId, _ in
+                // 微信式:建好会话直接进聊天页(不再停留在列表)
+                appState.openChat(roomId: roomId)
             }
         }
         .sheet(isPresented: $showInviteCreate) {
@@ -157,7 +158,7 @@ struct ChatsTab: View {
 
     // MARK: 已登录:列表
     private var loggedInList: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Group {
                 if vm.sortedRooms.isEmpty {
                     emptyState
@@ -207,6 +208,17 @@ struct ChatsTab: View {
                 // 进入过聊天/有新消息后,未读数与预览即时刷新
                 Task { await vm.loadRooms() }
             }
+            .onChange(of: appState.pendingRoomId) { _, roomId in
+                // 微信式:通讯录点好友 → 建好会话后切到本 Tab 并直接 push 聊天页
+                guard let roomId else { return }
+                Task { await openPendingRoom(roomId) }
+            }
+            .onAppear {
+                // 保险:切 Tab 时视图重建不一定触发 onChange
+                if let roomId = appState.pendingRoomId {
+                    Task { await openPendingRoom(roomId) }
+                }
+            }
             .navigationDestination(for: String.self) { roomId in
                 ChatView(
                     session: ChatRoomSession(
@@ -220,6 +232,13 @@ struct ChatsTab: View {
                 .onDisappear { appState.chatListVersion += 1 }
             }
         }
+    }
+
+    /// 消费跨 Tab「打开会话」请求:刷新列表 → push 该会话 → 清空信道
+    private func openPendingRoom(_ roomId: String) async {
+        await vm.loadRooms()
+        navPath = [roomId]
+        if appState.pendingRoomId == roomId { appState.pendingRoomId = nil }
     }
 
     /// 单行:头像 + 名称/时间 + 预览/未读;左滑操作 + 长按菜单

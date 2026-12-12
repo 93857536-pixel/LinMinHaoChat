@@ -263,69 +263,25 @@ struct NewDMSheet: View {
             errorMessage = "请先登录"
             return
         }
-        guard let myIdentity = IdentityStore.load() else {
-            busyUserId = nil
-            errorMessage = "身份密钥缺失"
-            return
-        }
         do {
-            // 1. 拉对方设备公钥(对方公钥缺失时自动等待:对方打开一次 App 即自动同步,
-            //    这里轮询最多 2 分钟,期间提示"正在等待",对方一开 App 立刻就能建房,无需手动重试)
-            var peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
-            var attempts = 0
-            while peerKeys.devices.isEmpty, attempts < 40 {
-                attempts += 1
-                errorMessage = "正在等待对方设备同步公钥…(已等 \(attempts * 3)s,对方打开一次 App 即自动同步,无需操作)"
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard !Task.isCancelled else { break }
-                peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
-            }
-            guard !peerKeys.devices.isEmpty else {
-                busyUserId = nil
-                errorMessage = "等了 2 分钟仍未拿到对方公钥。请让对方打开一次本 App(会自动上传公钥,无需任何操作),然后点「重试」"
-                return
-            }
-            // 2. 生成交换密钥 + 双向包装
-            let sessionKey = SessionKeyUtil.generate()
-            var wrappedKeys: [WrappedKeyEntry] = [WrappedKeyEntry(
-                userId: appState.userId ?? 0,
-                deviceId: myIdentity.deviceId,
-                wrappedKey: try IdentityCrypto.wrapSessionKey(
-                    sessionKey: sessionKey,
-                    peerEcdhPubB64: myIdentity.ecdhPub,
-                    myKeys: myIdentity
-                )
-            )]
-            for device in peerKeys.devices {
-                wrappedKeys.append(WrappedKeyEntry(
-                    userId: userId,
-                    deviceId: device.device_id,
-                    wrappedKey: try IdentityCrypto.wrapSessionKey(
-                        sessionKey: sessionKey,
-                        peerEcdhPubB64: device.ecdh_pub,
-                        myKeys: myIdentity
-                    )
-                ))
-            }
-            // 3. 建房(私聊幂等:已存在则复用)
-            let result = try await ChatAPI.createRoom(
-                type: "dm",
-                memberIds: [userId],
-                nameEnc: nil,
-                wrappedKeys: wrappedKeys,
+            // 统一走 DMService(与通讯录点好友同一条链路:已有私聊复用 / 缺公钥自动等 2 分钟)
+            let room = try await DMService.ensureDM(
+                userId: userId,
+                displayName: name,
                 token: token
-            )
-            // 4. 本地显示名(服务器 nameEnc 是密文,本地缓存明文标签,不上传)
+            ) { msg in
+                errorMessage = msg
+            }
+            errorMessage = nil
             let label = name.isEmpty ? "账号 \(userId)" : name
-            UserDefaults.standard.set(label, forKey: "lmh.room.label.\(result.room.id)")
             appState.chatListVersion += 1
             onRemembered?(userId, label)
             busyUserId = nil
             dismiss()
-            onCreated(result.room.id, label)
+            onCreated(room.id, label)
         } catch {
             busyUserId = nil
-            errorMessage = "创建失败:\(error.localizedDescription)"
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? "创建失败:\(error.localizedDescription)"
         }
     }
 

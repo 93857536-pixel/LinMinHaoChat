@@ -103,6 +103,38 @@ html.mv-native body {
   background: #f2f2f5;
 }
 
+/* 通讯录好友行:整行可点直达聊天 + 右侧「⋯」更多操作(微信式) */
+.mv-contact-row {
+  padding: 0;
+  gap: 0;
+}
+
+.mv-contact-hit {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 13px 14px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-size: 15px;
+  color: #111;
+}
+
+.mv-contact-hit:active:not(:disabled) {
+  background: #f2f2f5;
+}
+
+.mv-contact-more {
+  padding: 0 14px;
+  align-self: stretch;
+  font-size: 20px;
+  line-height: 1;
+  color: #8a8a8e;
+}
+
 .mv-row-icon {
   font-size: 19px;
   width: 24px;

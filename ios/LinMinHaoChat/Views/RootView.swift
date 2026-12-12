@@ -5,19 +5,10 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var inviteSession: InviteSession
-    @State private var selectedTab: AppTab = .chats
     @State private var activeInvite: InviteSession.InviteRequest?
 
-    enum AppTab: Hashable {
-        case chats, contacts, discover, me
-    }
-
-    init() {
-        _selectedTab = State(initialValue: .chats)
-    }
-
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $appState.activeTab) {
             ChatsTab()
                 .environmentObject(appState)
                 .tabItem {

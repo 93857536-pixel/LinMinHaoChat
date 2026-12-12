@@ -21,6 +21,7 @@ import CoinSendSheet from '../features/coins/CoinSendSheet';
 import { parseCoinCard, type CoinCardData } from '../features/coins/cardData';
 import { msgExt, coinMsgApi, friendsExt, avatarUrl, initialOf, type FriendEntry, type SearchUser } from '../features/api-ext';
 import { isMuted, toggleMuted } from '../roomFlags';
+import { setOpenRoomListener } from '../features/chat/openRoom';
 
 /** 会话列表行头像:私聊=对方好友头像(未传则首字母),群聊=群图标;独立组件隔离头像加载 */
 function RoomAvatar({ room, myId, friends, token }: {
@@ -322,6 +323,15 @@ export default function Chat() {
       if (!wsConnectedRef.current) pullNew(room.id, key as Bytes);
     }, 15_000);
   }, [token]);
+
+  /** 微信式:通讯录点好友 → 本组件收到「打开会话」请求后直接进入聊天 */
+  useEffect(() => {
+    setOpenRoomListener((room) => {
+      void refreshRooms();
+      void openRoom(room);
+    });
+    return () => setOpenRoomListener(null);
+  }, [openRoom, refreshRooms]);
 
   const pullNew = useCallback(async (roomId: string, key: Bytes) => {
     try {

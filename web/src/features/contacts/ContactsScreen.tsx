@@ -14,6 +14,7 @@ import { ensureIdentityKeys } from '../../crypto/keys';
 import { generateSessionKey, wrapSessionKey } from '../../crypto/session';
 import { friendsExt, avatarUrl, initialOf, type FriendEntry, type SearchUser } from '../api-ext';
 import { goTab } from '../shell/tabNav';
+import { requestOpenRoom } from '../chat/openRoom';
 
 /** 好友/搜索结果行的头像:有头像显示 objectURL 图片,否则回退首字母占位圆 */
 function Avatar({ userId, updatedAt, nickname, token }: {
@@ -136,7 +137,7 @@ export default function ContactsScreen() {
     }
   };
 
-  /** 发消息:复用已有 DM,否则新建(生成会话密钥 + 逐设备包装) */
+  /** 微信式:点好友行/头像 → 复用已有 DM 或新建,然后直接进聊天页(无操作面板) */
   const startDm = async (target: FriendEntry) => {
     setBusy('dm');
     setErr('');
@@ -145,34 +146,43 @@ export default function ContactsScreen() {
       const existing = roomsResp.rooms.find(
         (r) => r.type === 'dm' && r.memberIds.includes(target.userId)
       );
-      if (!existing) {
-        const me = await ensureIdentityKeys();
-        // 对方公钥缺失时自动等待:对方开一次 App 即同步,轮询 15s(5×3s)
-        let peerKeys = await keysApi.getUserKeys(target.userId, token);
-        let waited = 0;
-        while (!peerKeys.devices.length && waited < 5) {
-          waited += 1;
-          setErr('正在等待对方设备同步公钥…(对方打开一次 App 即自动同步,无需操作)');
-          await new Promise((r) => setTimeout(r, 3000));
-          peerKeys = await keysApi.getUserKeys(target.userId, token);
-        }
-        if (!peerKeys.devices.length) {
-          setErr('对方设备尚未同步公钥(对方打开一次 App 即会自动同步),请稍后再试');
-          return;
-        }
-        const key = generateSessionKey();
-        const wrappedKeys: { userId: number; deviceId: string; wrappedKey: string }[] = [
-          { userId: myId, deviceId: me.deviceId, wrappedKey: await wrapSessionKey(key, me.ecdhPub) },
-        ];
-        for (const d of peerKeys.devices) {
-          wrappedKeys.push({
-            userId: target.userId,
-            deviceId: d.device_id,
-            wrappedKey: await wrapSessionKey(key, d.ecdh_pub),
-          });
-        }
-        await chatApi.createRoom({ type: 'dm', memberIds: [target.userId], wrappedKeys }, token);
+      if (existing) {
+        // 已有会话:零等待直达
+        requestOpenRoom(existing);
+        goTab('chats');
+        return;
       }
+      const me = await ensureIdentityKeys();
+      // 对方公钥缺失时自动等待:对方开一次 App 即同步,轮询最多 2 分钟(40×3s)
+      let peerKeys = await keysApi.getUserKeys(target.userId, token);
+      let waited = 0;
+      while (!peerKeys.devices.length && waited < 40) {
+        waited += 1;
+        setErr(`正在等待对方设备同步公钥…(已等 ${waited * 3}s,对方打开一次 App 即自动同步,无需操作)`);
+        await new Promise((r) => setTimeout(r, 3000));
+        peerKeys = await keysApi.getUserKeys(target.userId, token);
+      }
+      if (!peerKeys.devices.length) {
+        setErr('等了 2 分钟仍未拿到对方公钥。请让对方打开一次本 App(会自动同步公钥),再重试');
+        return;
+      }
+      const key = generateSessionKey();
+      const wrappedKeys: { userId: number; deviceId: string; wrappedKey: string }[] = [
+        { userId: myId, deviceId: me.deviceId, wrappedKey: await wrapSessionKey(key, me.ecdhPub) },
+      ];
+      for (const d of peerKeys.devices) {
+        wrappedKeys.push({
+          userId: target.userId,
+          deviceId: d.device_id,
+          wrappedKey: await wrapSessionKey(key, d.ecdh_pub),
+        });
+      }
+      const resp = await chatApi.createRoom({ type: 'dm', memberIds: [target.userId], wrappedKeys }, token);
+      // 本地明文标签(服务器 nameEnc 是密文)
+      try {
+        localStorage.setItem(`lmh.room.label.${resp.room.id}`, target.nickname);
+      } catch { /* 空间满忽略 */ }
+      requestOpenRoom(resp.room);
       setActionTarget(null);
       goTab('chats');
     } catch (e) {
@@ -215,18 +225,36 @@ export default function ContactsScreen() {
       ) : friends.length === 0 ? (
         <p className="mv-hint">还没有好友,点右上角「＋ 添加」搜索加好友</p>
       ) : (
-        <div className="mv-card">
+        <>
+          {err && <p className="mv-error">{err}</p>}
+          <div className="mv-card">
           {friends.map((f) => (
-            <button key={f.userId} className="mv-row" onClick={() => setActionTarget(f)}>
-              <Avatar userId={f.userId} updatedAt={f.avatarUpdatedAt} nickname={f.nickname} token={token} />
-              <span className="mv-row-main">
-                <span className="mv-row-title">{f.nickname}</span>
-                <span className="mv-row-sub">{f.handle}</span>
-              </span>
-              <span className="mv-row-chev">›</span>
-            </button>
+            <div key={f.userId} className="mv-row mv-row-static mv-contact-row">
+              {/* 微信式:点行/头像直接进聊天页(已有会话零等待,没有则静默建房) */}
+              <button
+                className="mv-contact-hit"
+                disabled={busy !== null}
+                onClick={() => startDm(f)}
+              >
+                <Avatar userId={f.userId} updatedAt={f.avatarUpdatedAt} nickname={f.nickname} token={token} />
+                <span className="mv-row-main">
+                  <span className="mv-row-title">{f.nickname}</span>
+                  <span className="mv-row-sub">{f.handle}</span>
+                </span>
+                {busy === 'dm' && <span className="mv-row-sub">建立会话中…</span>}
+                <span className="mv-row-chev">›</span>
+              </button>
+              <button
+                className="mv-link-btn mv-contact-more"
+                aria-label="更多操作"
+                onClick={() => setActionTarget(f)}
+              >
+                ⋯
+              </button>
+            </div>
           ))}
-        </div>
+          </div>
+        </>
       )}
 
       {/* 搜索加好友 sheet(对齐 iOS FindFriendsSheet) */}

@@ -13,11 +13,29 @@ extension String {
     }
 }
 
+// MARK: - 全局底部 Tab(通讯录点好友 → 切到聊天 Tab 需要跨视图共享)
+
+enum AppTab: Hashable {
+    case chats, contacts, discover, me
+}
+
 // MARK: - 全局应用状态
 @MainActor
 final class AppState: ObservableObject {
     /// 单例访问
     static let shared = AppState()
+
+    /// 当前底部 Tab(微信式:点通讯录好友直接切到聊天)
+    @Published var activeTab: AppTab = .chats
+
+    /// 跨 Tab「打开会话」信道:通讯录点好友建好会话后写入,由 ChatsTab 消费并 push
+    @Published var pendingRoomId: String?
+
+    /// 微信式开聊:切到聊天 Tab 并请求打开该会话(已在该 Tab 时也会触发)
+    func openChat(roomId: String) {
+        pendingRoomId = roomId
+        activeTab = .chats
+    }
 
     /// 进入后台标志(触发隐私模糊层)
     @Published var isBackgrounded = false
