@@ -10,6 +10,10 @@ struct LinMinHaoChatApp: App {
     init() {
         // 设置通知代理
         UNUserNotificationCenter.current().delegate = NotificationManager.shared
+        #if DEBUG
+        // XCUITest 可点行注入(仅 DEBUG;-lmhSeedContacts)
+        CommonContactsStore.seedForUITestIfNeeded()
+        #endif
     }
 
     var body: some Scene {

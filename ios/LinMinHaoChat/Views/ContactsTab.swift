@@ -82,12 +82,20 @@ struct ContactsTab: View {
                                         Spacer(minLength: 0)
                                         if dmBusyUserId == c.userId {
                                             ProgressView().controlSize(.small)
+                                        } else {
+                                            // 微信式可点行的视觉提示(同时是「装的是新版」的一眼判据)
+                                            Image(systemName: "chevron.right")
+                                                .font(.footnote.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
                                         }
                                     }
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(!appState.isLoggedIn || dmBusyUserId != nil)
+                                // ⚠️ 不要把 isLoggedIn 放进 disabled:禁用 = 点击完全静默无反馈,
+                                // 用户只会觉得「点了没反应」。未登录交给 startChat 弹提示。
+                                .disabled(dmBusyUserId != nil)
+                                .accessibilityIdentifier("contactRow-\(c.userId)")
 
                                 Menu {
                                     Button("删除", role: .destructive) { store.remove(c) }
@@ -162,6 +170,12 @@ struct ContactsTab: View {
                 get: { dmError != nil },
                 set: { if !$0 { dmError = nil } }
             )) {
+                if !appState.isLoggedIn {
+                    Button("去登录") {
+                        dmError = nil
+                        appState.activeTab = .chats   // 登录入口在「聊天」页
+                    }
+                }
                 Button("好", role: .cancel) { dmError = nil }
             } message: {
                 Text(dmError ?? "")
@@ -238,12 +252,19 @@ struct ContactsTab: View {
                     Spacer(minLength: 0)
                     if dmBusyUserId == f.userId {
                         ProgressView().controlSize(.small)
+                    } else {
+                        // 微信式可点行的视觉提示(同时是「装的是新版」的一眼判据)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!appState.isLoggedIn || dmBusyUserId != nil)
+            // ⚠️ 不要把 isLoggedIn 放进 disabled:禁用 = 点击完全静默无反馈,用户只会觉得「点了没反应」
+            .disabled(dmBusyUserId != nil)
+            .accessibilityIdentifier("contactRow-\(f.userId)")
 
             Menu {
                 Button("发消息") {

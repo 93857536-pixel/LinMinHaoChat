@@ -56,4 +56,14 @@ final class CommonContactsStore: ObservableObject {
     func remember(userId: Int, name: String) {
         add(userId: userId, name: name)
     }
+
+    #if DEBUG
+    /// XCUITest 专用:带 `-lmhSeedContacts` 启动时注入一条本机联系人。
+    /// 目的:让「通讯录 → 点好友行」整行点击链路在**未登录**的模拟器上也能被真实点击验证
+    /// (未登录时服务端好友列表为空,没有可点的行)。仅 DEBUG 编译,Release 包里不存在。
+    static func seedForUITestIfNeeded() {
+        guard CommandLine.arguments.contains("-lmhSeedContacts") else { return }
+        shared.add(userId: 777001, name: "测试好友")
+    }
+    #endif
 }

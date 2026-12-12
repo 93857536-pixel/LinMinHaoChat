@@ -95,4 +95,36 @@ final class LinMinHaoChatUITests: XCTestCase {
             print("当前页面文本: \(allTexts.prefix(20))")
         }
     }
+
+    /// v44 回归:通讯录「点好友行 → 进聊天」的整行点击必须生效
+    ///
+    /// 背景:2026-12-12 用户反馈「点好友没反应,界面和以前一样」,根因是好友行
+    /// `.disabled(!isLoggedIn)`,未登录时点击完全静默(连提示都没有),观感与旧版一模一样。
+    /// 本用例用 -lmhSeedContacts 注入一条本机联系人(DEBUG),真实点一次整行:
+    /// 未登录时**必须弹出可见反馈**,禁止静默。
+    func testTappingContactRowGivesVisibleFeedback() throws {
+        let app = XCUIApplication()
+        app.launchArguments += ["-lmhSeedContacts"]
+        app.launch()
+
+        // 切到「通讯录」
+        let contactsTab = app.tabBars.buttons["通讯录"]
+        XCTAssertTrue(contactsTab.waitForExistence(timeout: 10), "底部「通讯录」tab 不存在")
+        contactsTab.tap()
+
+        // 注入的本机联系人行必须存在且可点(整行 Button)
+        let row = app.buttons["contactRow-777001"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "通讯录里找不到可点的联系人行(注入失败或行不可点)")
+        XCTAssertTrue(row.isHittable, "联系人行存在但不可点(isHittable=false)→ 用户会觉得「点了没反应」")
+
+        row.tap()
+
+        // 关键断言:点击后必须有可见反馈(未登录 → 弹「无法打开会话」提示)
+        let alert = app.alerts["无法打开会话"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 8), "点好友行后没有任何可见反馈(静默失败)")
+
+        // 「去登录」快捷入口也应存在(未登录场景)
+        print("✓ 点好友行 → 弹窗出现,按钮: \(alert.buttons.allElementsBoundByIndex.map { $0.label })")
+        alert.buttons["好"].tap()
+    }
 }
