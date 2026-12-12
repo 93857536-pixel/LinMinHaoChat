@@ -223,11 +223,20 @@ struct NewDMSheet: View {
             return
         }
         do {
-            // 1. 拉对方设备公钥
-            let peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
+            // 1. 拉对方设备公钥(对方公钥缺失时自动等待:对方打开一次 App 即自动同步,
+            //    这里轮询 15s,期间提示"正在等待",对方一开 App 立刻就能建房,无需手动重试)
+            var peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
+            var attempts = 0
+            while peerKeys.devices.isEmpty, attempts < 5 {
+                attempts += 1
+                errorMessage = "正在等待对方设备同步公钥…(对方打开一次 App 即自动同步,无需操作)"
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { break }
+                peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
+            }
             guard !peerKeys.devices.isEmpty else {
                 busyUserId = nil
-                errorMessage = "对方设备还未同步公钥(对方打开一次 App 即会自动同步),请稍后再试"
+                errorMessage = "对方设备尚未同步公钥(对方打开一次 App 即会自动同步),请稍后再试"
                 return
             }
             // 2. 生成交换密钥 + 双向包装

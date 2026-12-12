@@ -147,9 +147,17 @@ export default function ContactsScreen() {
       );
       if (!existing) {
         const me = await ensureIdentityKeys();
-        const peerKeys = await keysApi.getUserKeys(target.userId, token);
+        // 对方公钥缺失时自动等待:对方开一次 App 即同步,轮询 15s(5×3s)
+        let peerKeys = await keysApi.getUserKeys(target.userId, token);
+        let waited = 0;
+        while (!peerKeys.devices.length && waited < 5) {
+          waited += 1;
+          setErr('正在等待对方设备同步公钥…(对方打开一次 App 即自动同步,无需操作)');
+          await new Promise((r) => setTimeout(r, 3000));
+          peerKeys = await keysApi.getUserKeys(target.userId, token);
+        }
         if (!peerKeys.devices.length) {
-          setErr('对方设备还未同步公钥,请让对方打开一次 App(会自动同步),或升级到最新版后再试');
+          setErr('对方设备尚未同步公钥(对方打开一次 App 即会自动同步),请稍后再试');
           return;
         }
         const key = generateSessionKey();
