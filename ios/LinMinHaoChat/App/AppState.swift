@@ -1,5 +1,18 @@
 import Foundation
 
+// MARK: - String 扩展(base64url 补齐 padding,供 JWT exp 解析)
+
+extension String {
+    /// base64url → base64 padding:JWT 的 payload 段是 base64url 无 padding
+    func paddingToB64() -> String {
+        var s = replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = s.count % 4
+        if rem == 2 { s += "==" }
+        if rem == 3 { s += "=" }
+        return s
+    }
+}
+
 // MARK: - 全局应用状态
 @MainActor
 final class AppState: ObservableObject {
@@ -167,7 +180,14 @@ final class AppState: ObservableObject {
 
         // 有登录态则后台刷新资料(demo 模式跳过,不发网络请求)
         if authToken != nil, !isDemoMode {
-            Task { await refreshProfile() }
+            Task {
+                // 系统自动认证:本地 JWT 临期/过期(剩余 <2 分钟)时,用 Keychain 里的
+                // sessionId 静默换发新 JWT(30 天滑动续期),全程无验证码
+                if let t = authToken, Self.jwtSecondsLeft(t) < 120 {
+                    _ = await AuthSession.silentRefresh()
+                }
+                await refreshProfile()
+            }
         }
 
 
@@ -318,6 +338,17 @@ final class AppState: ObservableObject {
     }
 
     var isLoggedIn: Bool { authToken != nil }
+
+    /// 本地 JWT 剩余有效秒数(解析 payload 的 exp);解析失败返回大数(交给请求层 401 兜底)
+    static func jwtSecondsLeft(_ token: String) -> Int {
+        let parts = token.components(separatedBy: ".")
+        guard parts.count >= 2 else { return 3600 * 24 }
+        let b64 = parts[1].paddingToB64()
+        guard let data = Data(base64Encoded: b64),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let exp = obj["exp"] as? TimeInterval else { return 3600 * 24 }
+        return Int(exp - Date().timeIntervalSince1970)
+    }
 
     // MARK: - Network Monitoring
     private func startNetworkMonitoring() {

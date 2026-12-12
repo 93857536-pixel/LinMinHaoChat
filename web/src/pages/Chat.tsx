@@ -19,8 +19,62 @@ import MemberManageScreen from '../features/chat/MemberManageScreen';
 import CoinCard from '../features/coins/CoinCard';
 import CoinSendSheet from '../features/coins/CoinSendSheet';
 import { parseCoinCard, type CoinCardData } from '../features/coins/cardData';
-import { msgExt, coinMsgApi } from '../features/api-ext';
+import { msgExt, coinMsgApi, friendsExt, avatarUrl, initialOf, type FriendEntry, type SearchUser } from '../features/api-ext';
 import { isMuted, toggleMuted } from '../roomFlags';
+
+/** 会话列表行头像:私聊=对方好友头像(未传则首字母),群聊=群图标;独立组件隔离头像加载 */
+function RoomAvatar({ room, myId, friends, token }: {
+  room: RoomMeta;
+  myId: number;
+  friends: Map<number, FriendEntry>;
+  token: string;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const peerId = room.type === 'dm' ? room.memberIds.find((id) => id !== myId) : undefined;
+  const friend = peerId ? friends.get(peerId) : undefined;
+
+  useEffect(() => {
+    let alive = true;
+    setUrl(null);
+    if (room.type !== 'dm' || !peerId || !friend?.hasAvatar) return;
+    avatarUrl(peerId, friend.avatarUpdatedAt, token).then((u) => {
+      if (alive) setUrl(u);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [room.id, room.type, peerId, friend?.hasAvatar, friend?.avatarUpdatedAt, token]);
+
+  if (room.type === 'group') {
+    return <div className="avatar">群</div>;
+  }
+  if (url) {
+    return <img className="avatar avatar-img" src={url} alt="" />;
+  }
+  const label = friend?.nickname || (peerId ? `用户 #${peerId}` : '会话');
+  return <div className="avatar">{initialOf(label)}</div>;
+}
+
+/** 列表时间(微信式):今天→HH:MM,昨天→"昨天",本周内→周X,更早→M/D 或 年/M/D */
+function formatListTime(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ts >= startOfToday) return time;
+  if (ts >= startOfToday - 86_400_000) return '昨天';
+  const day = now.getDay(); // 0=日
+  const weekdayStart = startOfToday - 6 * 86_400_000; // 本周一
+  if (ts >= weekdayStart && day !== 0) {
+    const names = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    return names[(d.getDay() + 6) % 7];
+  }
+  if (d.getFullYear() !== now.getFullYear()) {
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+  }
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
 
 interface DecryptedMsg {
   id: string;
@@ -58,12 +112,31 @@ export default function Chat() {
   const [showCreate, setShowCreate] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [peerIdInput, setPeerIdInput] = useState('');
+  /* 新建私聊 = 搜索(昵称/账号 ID/手机号后 4 位,走 /friends/search)+ 好友快捷区;数字 ID 仅作高级兜底 */
+  const [peerQuery, setPeerQuery] = useState('');
+  const [peerResults, setPeerResults] = useState<SearchUser[]>([]);
+  const [peerSearching, setPeerSearching] = useState(false);
+  const [peerBusyId, setPeerBusyId] = useState<number | null>(null);
+  const [quickFriends, setQuickFriends] = useState<FriendEntry[]>([]);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   /** 林币卡片刷新计数(WS 的 coin_* 事件 / 本地领取成功后 +1,驱动卡片重新 GET 终态) */
   const [coinTick, setCoinTick] = useState(0);
   /** 林币发送面板:群红包(群聊)/ 转账(私聊) */
   const [coinSheet, setCoinSheet] = useState<'none' | 'redpack' | 'transfer'>('none');
+  /** 好友映射(userId → FriendEntry):会话列表私聊行显示昵称/头像,群聊不变 */
+  const [friends, setFriends] = useState<Map<number, FriendEntry>>(new Map());
+  /** 会话列表预览缓存(仅本机:最后一条消息文本+时间,微信式;E2EE 服务器不存明文预览) */
+  const [previewMap, setPreviewMap] = useState<Record<string, { text: string; ts: number }>>(() => {
+    try { return JSON.parse(localStorage.getItem('lmh.chat.preview.v1') || '{}'); } catch { return {}; }
+  });
+  const savePreview = (roomId: string, text: string, ts: number) => {
+    setPreviewMap((prev) => {
+      const next = { ...prev, [roomId]: { text, ts } };
+      try { localStorage.setItem('lmh.chat.preview.v1', JSON.stringify(next)); } catch { /* 空间满时忽略 */ }
+      return next;
+    });
+  };
 
   const keyCache = useRef(new Map<string, Bytes>());
   const lastSeqRef = useRef(0);
@@ -92,6 +165,14 @@ export default function Chat() {
 
   useEffect(() => {
     refreshRooms();
+    // 好友映射:会话列表私聊行显示昵称/头像(失败静默,回退旧样式)
+    friendsExt.list(token)
+      .then((r) => {
+        const m = new Map<number, FriendEntry>();
+        for (const f of r.friends) m.set(f.userId, f);
+        setFriends(m);
+      })
+      .catch(() => { /* 好友加载失败不影响聊天 */ });
     return () => {
       closedRef.current = true;
       if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
@@ -173,6 +254,11 @@ export default function Chat() {
     setMessages(dec);
     lastSeqRef.current = dec.length ? dec[dec.length - 1].seq : 0;
     if (lastSeqRef.current > 0) chatApi.read(room.id, lastSeqRef.current, token).catch(() => {});
+    // 会话列表预览:用最后一条消息(微信式列表预览;纯本机缓存)
+    if (dec.length) {
+      const last = dec[dec.length - 1];
+      savePreview(room.id, previewText(last), last.ts);
+    }
 
     // 3. WS 订阅(断线自动重连,JWT 可复用,无需重新鉴权)
     let retries = 0;
@@ -256,6 +342,9 @@ export default function Chat() {
           return [...prev, ...dec.filter((d) => !seen.has(d.seq))].sort((a, b) => a.seq - b.seq);
         });
         chatApi.read(roomId, lastSeqRef.current, token).catch(() => {});
+        // 列表预览更新:最近一条新消息
+        const newest = dec[dec.length - 1];
+        savePreview(roomId, previewText(newest), newest.ts);
       }
     } catch { /* ignore */ }
   }, [token]);
@@ -319,10 +408,38 @@ export default function Chat() {
     setMessages((prev) => prev.filter((x) => x.id !== m.id));
   };
 
-  /** 创建私聊 */
-  const createDm = async () => {
-    const peerId = Number(peerIdInput.trim());
-    if (!Number.isInteger(peerId) || peerId <= 0) { setErr('请输入对方的用户 ID(数字)'); return; }
+  /* 新建私聊弹窗打开:拉取好友作快捷区(前 8 个,免搜索直接发起) */
+  useEffect(() => {
+    if (!showCreate) return;
+    setPeerQuery('');
+    setPeerResults([]);
+    setErr('');
+    friendsExt.list(token)
+      .then((r) => setQuickFriends(r.friends.slice(0, 8)))
+      .catch(() => setQuickFriends([]));
+  }, [showCreate, token]);
+
+  /* 搜索(≥2 字符,300ms 防抖;纯数字 ≥4 位 = 手机号后 4 位搜,否则昵称/账号 ID 模糊) */
+  useEffect(() => {
+    const q = peerQuery.trim();
+    if (!showCreate || q.length < 2) {
+      setPeerResults([]);
+      setPeerSearching(false);
+      return;
+    }
+    let alive = true;
+    const t = window.setTimeout(() => {
+      setPeerSearching(true);
+      friendsExt.search(q, token)
+        .then((r) => { if (alive) setPeerResults(r.users); })
+        .catch(() => { if (alive) setPeerResults([]); })
+        .finally(() => { if (alive) setPeerSearching(false); });
+    }, 300);
+    return () => { alive = false; window.clearTimeout(t); };
+  }, [peerQuery, showCreate, token]);
+
+  /** 按 userId 创建(或复用)私聊并进入 —— 搜索命中 / 好友快捷区 / 数字 ID 兜底共用 */
+  const startDmWith = async (peerId: number) => {
     if (peerId === myIdRef.current) { setErr('不能和自己创建私聊'); return; }
     setBusy(true);
     setErr('');
@@ -341,7 +458,7 @@ export default function Chat() {
       const resp = await chatApi.createRoom({ type: 'dm', memberIds: [peerId], wrappedKeys }, token);
       keyCache.current.set(resp.room.id, key);
       setShowCreate(false);
-      setPeerIdInput('');
+      setPeerQuery('');
       setActive(resp.room);
       await refreshRooms();
       await openRoom(resp.room);
@@ -349,6 +466,22 @@ export default function Chat() {
       setErr((e as Error).message === 'not_found' ? '用户不存在' : '创建失败,请稍后重试');
     }
     setBusy(false);
+  };
+
+  /** 搜索命中/好友快捷:点一下就发起私聊(系统自动识别,无需输数字 ID) */
+  const quickStart = async (u: { userId: number }) => {
+    if (peerBusyId !== null) return;
+    setPeerBusyId(u.userId);
+    await startDmWith(u.userId);
+    setPeerBusyId(null);
+  };
+
+  /** 创建私聊(高级兜底:手输数字 ID;搜索/快捷区已覆盖绝大多数场景) */
+  const createDm = async () => {
+    const peerId = Number(peerIdInput.trim());
+    if (!Number.isInteger(peerId) || peerId <= 0) { setErr('请输入对方的用户 ID(数字)'); return; }
+    if (peerId === myIdRef.current) { setErr('不能和自己创建私聊'); return; }
+    await startDmWith(peerId);
   };
 
   const send = async () => {
@@ -371,6 +504,7 @@ export default function Chat() {
             const mine: DecryptedMsg = { id: resp.id, seq: resp.seq, mine: true, senderId: myIdRef.current, ts: resp.ts, kind: 'msg', text, read: true };
             return seen.has(resp.seq) ? prev : [...prev, mine].sort((a, b) => a.seq - b.seq);
           });
+          savePreview(active.id, text, resp.ts);
           chatApi.read(active.id, resp.seq, token).catch(() => {});
           refreshRooms();
           break;
@@ -653,7 +787,18 @@ export default function Chat() {
   const roomName = (r: RoomMeta) => {
     if (r.nameEnc) return '群聊';
     const other = r.memberIds.find((id) => id !== myIdRef.current);
-    return other ? `用户 #${other}` : '会话';
+    return other ? (friends.get(other)?.nickname || `用户 #${other}`) : '会话';
+  };
+
+  /** 会话列表预览文案(微信式:附件/林币显示占位符,文本显示原文) */
+  const previewText = (m: DecryptedMsg) => {
+    if (m.kind === 'coin') return m.coin?.c === 'redpack' ? '[红包]' : '[林币转账]';
+    if (m.kind === 'attachment' && m.att) {
+      if (m.att.mime.startsWith('image/')) return '[图片]';
+      if (m.att.mime.startsWith('audio/')) return '[语音]';
+      return `[文件] ${m.att.name}`;
+    }
+    return m.text;
   };
 
   /** 私聊里的对方 userId(林币转账卡片的收款人) */
@@ -678,26 +823,48 @@ export default function Chat() {
         <>
           {rooms.length === 0 && (
             <div className="msg sys" style={{ padding: 40, textAlign: 'center' }}>
-              还没有会话<br />输入对方用户 ID 发起私聊(对方 ID 显示在自己账号信息中)
+              还没有会话<br />点「＋ 新建私聊」搜索好友或输入数字 ID 发起私聊
             </div>
           )}
           <div className="rooms">
-            {rooms.map((r) => (
+            {rooms
+              .map((r) => ({ r, pv: previewMap[r.id] }))
+              .sort((a, b) => (b.pv?.ts || 0) - (a.pv?.ts || 0))
+              .map(({ r, pv }) => {
+              const peerId = r.type === 'dm' ? r.memberIds.find((id) => id !== myIdRef.current) : undefined;
+              const friend = peerId !== undefined ? friends.get(peerId) : undefined;
+              const isDm = r.type === 'dm' && peerId !== undefined;
+              const preview = pv?.text || '';
+              const timeLabel = pv ? formatListTime(pv.ts) : '';
+              return (
               <div key={r.id} className="room-item" onClick={() => openRoom(r)}>
-                <div className="avatar">{r.type === 'group' ? '群' : '私'}</div>
-                <div className="name">{roomName(r)}</div>
-                {r.unread > 0 && !mutedMap[r.id] && <span className="badge">{r.unread}</span>}
-                <button
-                  className="btn btn-small btn-ghost"
-                  style={{ flex: 'none', padding: '2px 6px', fontSize: 14 }}
-                  onClick={(e) => onToggleMute(r.id, e)}
-                  title={mutedMap[r.id] ? '已免打扰(点击恢复提醒)' : '开启免打扰'}
-                  aria-label={mutedMap[r.id] ? '已免打扰' : '开启免打扰'}
-                >
-                  {mutedMap[r.id] ? '🔕' : '🔔'}
-                </button>
+                <RoomAvatar room={r} myId={myIdRef.current} friends={friends} token={token} />
+                <div className="room-body">
+                  <div className="room-top">
+                    <div className="name">
+                      {isDm && friend ? friend.nickname : roomName(r)}
+                    </div>
+                    {r.unread > 0 && !mutedMap[r.id] && <span className="badge">{r.unread}</span>}
+                    {timeLabel && <span className="time">{timeLabel}</span>}
+                  </div>
+                  <div className="room-bottom">
+                    <span className="preview">
+                      {preview || '🔒 端到端加密会话已建立'}
+                    </span>
+                    <button
+                      className="btn btn-small btn-ghost"
+                      style={{ flex: 'none', padding: '2px 6px', fontSize: 14 }}
+                      onClick={(e) => onToggleMute(r.id, e)}
+                      title={mutedMap[r.id] ? '已免打扰(点击恢复提醒)' : '开启免打扰'}
+                      aria-label={mutedMap[r.id] ? '已免打扰' : '开启免打扰'}
+                    >
+                      {mutedMap[r.id] ? '🔕' : '🔔'}
+                    </button>
+                  </div>
+                </div>
               </div>
-            ))}
+            );
+            })}
           </div>
         </>
       ) : (
@@ -857,20 +1024,84 @@ export default function Chat() {
         </>
       )}
 
-      {/* 新建私聊弹窗 */}
+      {/* 新建私聊弹窗:搜索(昵称/账号 ID/手机号后 4 位)+ 好友快捷区;点一下即发起,无需输数字 ID */}
       {showCreate && (
         <div className="modal-backdrop" onClick={() => setShowCreate(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginBottom: 12 }}>新建私聊</h3>
             <div className="field">
-              <label>对方用户 ID</label>
-              <input className="input" inputMode="numeric" placeholder="例如 1002" value={peerIdInput} onChange={(e) => setPeerIdInput(e.target.value)} />
+              <label>搜索</label>
+              <input
+                className="input"
+                placeholder="昵称 / 账号 ID / 手机号后 4 位"
+                value={peerQuery}
+                autoFocus
+                onChange={(e) => setPeerQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && peerResults.length === 1) void quickStart(peerResults[0]);
+                }}
+              />
             </div>
-            <p className="hint" style={{ marginBottom: 12 }}>提示:对方需要在「登录」后,在地址栏访问 /chat 页面并在设备菜单中查看自己的 ID。</p>
-            {err && <div className="error">{err}</div>}
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-              <button className="btn btn-small btn-ghost" onClick={() => setShowCreate(false)}>取消</button>
-              <button className="btn btn-small btn-primary" onClick={createDm} disabled={busy}>创建</button>
+            {peerSearching && <p className="hint" style={{ marginBottom: 8 }}>搜索中…</p>}
+            {!peerSearching && peerQuery.trim().length >= 2 && peerResults.length === 0 && (
+              <p className="hint" style={{ marginBottom: 8 }}>没有找到匹配的用户</p>
+            )}
+            {peerResults.length > 0 && (
+              <div style={{ maxHeight: 220, overflow: 'auto', marginBottom: 10 }}>
+                {peerResults.map((u) => (
+                  <div key={u.userId} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0' }}>
+                    <div style={{ width: 34, height: 34, borderRadius: '50%', flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--accent)', color: '#fff', fontSize: 14, fontWeight: 600 }}>{initialOf(u.nickname || u.handle)}</div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 14 }}>{u.nickname || u.handle}</div>
+                      <div style={{ fontSize: 12, opacity: 0.6 }}>{u.handle}{u.phoneMasked ? ` · ${u.phoneMasked}` : ''}</div>
+                    </div>
+                    <button
+                      className="btn btn-small btn-primary"
+                      disabled={peerBusyId === u.userId || busy}
+                      onClick={() => void quickStart(u)}
+                    >
+                      {peerBusyId === u.userId ? '发起中…' : '聊天'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {quickFriends.length > 0 && peerQuery.trim().length < 2 && (
+              <>
+                <div style={{ fontSize: 12, opacity: 0.6, marginBottom: 4 }}>好友(点一下直接发起)</div>
+                <div style={{ maxHeight: 160, overflow: 'auto', marginBottom: 10 }}>
+                  {quickFriends.map((f) => (
+                    <div key={f.userId} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0' }}>
+                      <div style={{ width: 34, height: 34, borderRadius: '50%', flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--accent)', color: '#fff', fontSize: 14, fontWeight: 600 }}>{initialOf(f.nickname || f.handle)}</div>
+                      <div style={{ flex: 1, minWidth: 0, fontSize: 13.5 }}>{f.nickname || f.handle}</div>
+                      <button
+                        className="btn btn-small"
+                        disabled={peerBusyId === f.userId || busy}
+                        onClick={() => void quickStart(f)}
+                      >
+                        {peerBusyId === f.userId ? '发起中…' : '聊天'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            {err && <div className="error" style={{ marginBottom: 8 }}>{err}</div>}
+            <details style={{ marginBottom: 8 }}>
+              <summary style={{ fontSize: 12.5, opacity: 0.7, cursor: 'pointer' }}>高级:直接输入对方用户 ID(数字)</summary>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <input
+                  className="input"
+                  inputMode="numeric"
+                  placeholder="例如 1002"
+                  value={peerIdInput}
+                  onChange={(e) => setPeerIdInput(e.target.value)}
+                />
+                <button className="btn btn-small" onClick={createDm} disabled={busy}>创建</button>
+              </div>
+            </details>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button className="btn btn-small btn-ghost" onClick={() => setShowCreate(false)}>关闭</button>
             </div>
           </div>
         </div>

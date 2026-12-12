@@ -7,7 +7,7 @@
  * ⚠️ 好友模型是「即时互加」(server/src/routes/friends.ts 注释明确:无申请/同意两步),
  *    不要设计「待同意」流程。
  */
-import { ApiError } from '../api';
+import { ApiError, refreshAuthToken } from '../api';
 
 const BASE = (globalThis as unknown as { __LMH_API_BASE__?: string }).__LMH_API_BASE__ || '/api';
 
@@ -17,23 +17,35 @@ async function req<T>(
   path: string,
   opts: { method?: string; body?: unknown; token?: string; raw?: boolean } = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-  if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
-  const res = await fetch(BASE + path, {
-    method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
+  const doFetch = (tok: string | undefined) => {
+    const h: Record<string, string> = {};
+    if (opts.body !== undefined) h['Content-Type'] = 'application/json';
+    if (tok) h['Authorization'] = `Bearer ${tok}`;
+    return fetch(BASE + path, {
+      method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
+      headers: h,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  };
+  let res = await doFetch(opts.token);
   if (!res.ok) {
-    let msg = res.statusText;
-    let data: Record<string, unknown> | undefined;
-    try {
-      const j = (await res.json()) as Record<string, unknown>;
-      msg = String(j.error || msg);
-      data = j;
-    } catch { /* ignore */ }
-    throw new ApiError(res.status, msg, data);
+    // 401(JWT 过期):带 token 的业务端点 → 静默续签(sessionId)后重试一次
+    if (res.status === 401 && opts.token && !path.startsWith('/auth/') && !path.startsWith('/pns/')) {
+      const fresh = await refreshAuthToken();
+      if (fresh && fresh !== opts.token) {
+        res = await doFetch(fresh);
+      }
+    }
+    if (!res.ok) {
+      let msg = res.statusText;
+      let data: Record<string, unknown> | undefined;
+      try {
+        const j = (await res.json()) as Record<string, unknown>;
+        msg = String(j.error || msg);
+        data = j;
+      } catch { /* ignore */ }
+      throw new ApiError(res.status, msg, data);
+    }
   }
   if (opts.raw) return res as unknown as T;
   return (await res.json()) as T;

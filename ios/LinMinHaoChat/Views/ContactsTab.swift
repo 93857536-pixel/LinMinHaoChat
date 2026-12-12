@@ -121,10 +121,10 @@ struct ContactsTab: View {
                     .environmentObject(appState)
             }
             .sheet(isPresented: $showNewDM) {
-                NewDMSheet(prefillUserId: dmPrefill) { _, name in
-                    if let uid = Int(dmPrefill) {
-                        store.remember(userId: uid, name: name)
-                    }
+                NewDMSheet(prefillUserId: dmPrefill) { _, _ in
+                    // 跳转由宿主的 loadRooms/刷新处理
+                } onRemembered: { uid, name in
+                    store.remember(userId: uid, name: name)
                 }
                 .environmentObject(appState)
             }

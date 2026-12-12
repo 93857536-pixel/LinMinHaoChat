@@ -166,6 +166,37 @@ authRouter.post('/login', async (req, res) => {
 });
 
 /**
+ * 静默续签(系统自动认证):客户端持登录时颁发的 sessionId(本地持久化,高熵随机),
+ * JWT 过期(7 天)后无需重新输验证码即可换发新 JWT。
+ * - 条件:session 未过 30 天有效期 + 用户未被封禁
+ * - 效果:签发新 7 天 JWT + session 滑动续期(活跃使用不断线)
+ * - 凭证型端点:不要求 JWT,sessionId 本身即凭证;IP 限流防滥用
+ */
+authRouter.post('/refresh', async (req, res) => {
+  const ip = clientIp(req);
+  const rl = rateLimit(`auth:refresh:${ip}`, 30, 60_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
+  const sid = String((req.body || {}).sessionId || '').slice(0, 128);
+  // 统一 401,不泄露 session 是否存在/是否过期
+  if (sid.length < 16) return res.status(401).json({ error: 'unauthorized' });
+  const s = db.prepare('SELECT user_id, device, expires_at FROM sessions WHERE id=?').get(sid) as
+    | { user_id: number; device: string | null; expires_at: number }
+    | undefined;
+  const now = Date.now();
+  if (!s || s.expires_at <= now) return res.status(401).json({ error: 'unauthorized' });
+  const u = db.prepare('SELECT id, handle, nickname, banned FROM users WHERE id=?').get(s.user_id) as
+    | { id: number; handle: string | null; nickname: string | null; banned: number }
+    | undefined;
+  if (!u) return res.status(401).json({ error: 'unauthorized' });
+  if (u.banned) return res.status(403).json({ error: 'banned' });
+  // 滑动续期:每次成功续签把 session 有效期推后 30 天(活跃即不断线)
+  db.prepare('UPDATE sessions SET expires_at=? WHERE id=?').run(now + SESSION_TTL_MS, sid);
+  const jwt = await signUserJwt(u.id, s.device || 'default');
+  logger.info('session_refreshed', { id: u.id, ip });
+  res.json({ ok: true, token: jwt, user: { id: u.id, handle: u.handle, nickname: u.nickname ?? u.handle } });
+});
+
+/**
  * 当前账号资料(供 App 启动时恢复用户名/账号 ID)
  * GET /api/auth/me → { ok, user: { id, handle, nickname, createdAt, phoneMasked, emailMasked } }
  */

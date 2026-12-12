@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 查找好友 —— 服务端按 handle 模糊 / 号码末 4 位搜索(脱敏结果)。
-/// 操作:添加好友(双向互加,即时生效)/ 发起私聊。
+/// 操作:添加好友(双向互加,即时生效)/ 一键发起私聊(无需输数字 ID)。
 struct FindFriendsSheet: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
@@ -10,8 +10,6 @@ struct FindFriendsSheet: View {
     @State private var searching = false
     @State private var searched = false
     @State private var errorText: String?
-    @State private var dmPrefill = ""
-    @State private var showNewDM = false
     @State private var busyUserId: Int?
 
     var body: some View {
@@ -66,14 +64,17 @@ struct FindFriendsSheet: View {
                             Spacer()
                             if u.isFriend {
                                 Button {
-                                    dmPrefill = String(u.userId)
-                                    showNewDM = true
+                                    Task { await startDM(u) }
                                 } label: {
-                                    Label("聊天", systemImage: "bubble.left")
-                                        .font(.caption)
+                                    if busyUserId == u.userId {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Label("聊天", systemImage: "bubble.left")
+                                            .font(.caption)
+                                    }
                                 }
-                                .buttonStyle(.bordered)
-                                .disabled(!appState.isLoggedIn)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!appState.isLoggedIn || busyUserId != nil)
                             } else {
                                 Button {
                                     Task { await addFriend(u) }
@@ -86,7 +87,7 @@ struct FindFriendsSheet: View {
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(!appState.isLoggedIn)
+                                .disabled(!appState.isLoggedIn || busyUserId != nil)
                             }
                         }
                     }
@@ -99,9 +100,13 @@ struct FindFriendsSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showNewDM) {
-                NewDMSheet(prefillUserId: dmPrefill) { _, _ in }
-                    .environmentObject(appState)
+            .alert("无法发起聊天", isPresented: Binding(
+                get: { errorText != nil && (errorText?.contains("聊天") ?? false) },
+                set: { if !$0 { errorText = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(errorText ?? "")
             }
         }
     }
@@ -141,6 +146,60 @@ struct FindFriendsSheet: View {
             }
         } catch {
             errorText = "添加失败:\(error.localizedDescription)"
+        }
+    }
+
+    /// 一键发起私聊:搜索命中直接 ECDH 建房(无需输数字 ID;私聊幂等,已存在则复用)
+    private func startDM(_ u: FriendsAPI.SearchUser) async {
+        guard appState.isLoggedIn, let token = appState.authToken else {
+            errorText = "聊天:请先登录"
+            return
+        }
+        busyUserId = u.userId
+        defer { busyUserId = nil }
+        do {
+            let peerKeys = try await KeysAPI.getUserKeys(u.userId, token: token)
+            guard !peerKeys.devices.isEmpty else {
+                errorText = "聊天:对方还没有上传公钥(对方需先登录一次)"
+                return
+            }
+            guard let myIdentity = IdentityStore.load() else {
+                errorText = "聊天:身份密钥缺失"
+                return
+            }
+            let sessionKey = SessionKeyUtil.generate()
+            var wrappedKeys: [WrappedKeyEntry] = [WrappedKeyEntry(
+                userId: appState.userId ?? 0,
+                deviceId: myIdentity.deviceId,
+                wrappedKey: try IdentityCrypto.wrapSessionKey(
+                    sessionKey: sessionKey,
+                    peerEcdhPubB64: myIdentity.ecdhPub,
+                    myKeys: myIdentity
+                )
+            )]
+            for device in peerKeys.devices {
+                wrappedKeys.append(WrappedKeyEntry(
+                    userId: u.userId,
+                    deviceId: device.device_id,
+                    wrappedKey: try IdentityCrypto.wrapSessionKey(
+                        sessionKey: sessionKey,
+                        peerEcdhPubB64: device.ecdh_pub,
+                        myKeys: myIdentity
+                    )
+                ))
+            }
+            let result = try await ChatAPI.createRoom(
+                type: "dm",
+                memberIds: [u.userId],
+                nameEnc: nil,
+                wrappedKeys: wrappedKeys,
+                token: token
+            )
+            UserDefaults.standard.set(u.displayName, forKey: "lmh.room.label.\(result.room.id)")
+            appState.chatListVersion += 1
+            dismiss()
+        } catch {
+            errorText = "聊天失败:\(error.localizedDescription)"
         }
     }
 }

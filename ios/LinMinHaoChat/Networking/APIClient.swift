@@ -45,12 +45,18 @@ enum APIClient {
     }
 
     /// 通用请求。body 为 [String: Any] 时走 JSONSerialization;为 Encodable 时走 JSONEncoder。
+    /// 401(JWT 过期)且请求带 token 时:自动走静默续签(见 AuthSession)换新 JWT 后重试一次。
     static func request<T: Decodable>(
         _ path: String,
         method: String? = nil,
         body: Any? = nil,
         token: String? = nil
     ) async throws -> T {
+        let data = try await performJSON(path: path, method: method, body: body, token: token)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func performJSON(path: String, method: String?, body: Any?, token: String?) async throws -> Data {
         var req = makeRequest(path)
         req.httpMethod = method ?? (body != nil ? "POST" : "GET")
         if let body {
@@ -64,7 +70,19 @@ enum APIClient {
         if let token {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        return try await send(req)
+        do {
+            return try await sendRaw(req)
+        } catch let e {
+            // 系统自动认证:JWT 过期(401)→ 用 Keychain 里的 sessionId 静默换新 JWT,重试一次。
+            // auth/pns 端点本身 401 = session 失效,直接抛出走登录流程,避免递归 refresh。
+            guard let apiErr = e as? ApiError, apiErr.status == 401,
+                  !path.hasPrefix("/auth/"), !path.hasPrefix("/pns/"),
+                  let token,
+                  let fresh = await AuthSession.silentRefresh(), fresh != token
+            else { throw e }
+            req.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+            return try await sendRaw(req)
+        }
     }
 
     /// 原字节请求(附件上传/下载)
@@ -80,7 +98,17 @@ enum APIClient {
         req.httpBody = bodyData
         if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        return try await sendRaw(req)
+        do {
+            return try await sendRaw(req)
+        } catch let e {
+            guard let apiErr = e as? ApiError, apiErr.status == 401,
+                  !path.hasPrefix("/auth/"), !path.hasPrefix("/pns/"),
+                  let token,
+                  let fresh = await AuthSession.silentRefresh(), fresh != token
+            else { throw e }
+            req.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+            return try await sendRaw(req)
+        }
     }
 
     private static func send<T: Decodable>(_ req: URLRequest) async throws -> T {
@@ -107,6 +135,35 @@ enum APIClient {
 }
 
 // MARK: - 登录认证(与 server/src/routes/auth.ts 对齐)
+
+/// 静默续签(系统自动认证):JWT 有效期 7 天,服务端 session 30 天(滑动续期)。
+/// 401 时读 Keychain 里的 sessionId 换发新 JWT 并回写,用户全程无感;
+/// session 失效/过期(401 unauthorized)返回 nil,调用方回落到验证码登录。
+@MainActor
+enum AuthSession {
+    private static var inFlight: Task<String?, Never>?
+
+    /// 并发去重:同一时刻只发一个 refresh 请求;成功后更新 AppState.token + Keychain
+    static func silentRefresh() async -> String? {
+        if let task = inFlight { return await task.value }
+        let task = Task<String?, Never> {
+            defer { inFlight = nil }
+            guard let sid = KeychainStore.load(account: "lmh.auth.session"),
+                  let sidStr = String(data: sid, encoding: .utf8), sidStr.count >= 16 else {
+                return nil
+            }
+            struct R: Decodable { let ok: Bool; let token: String }
+            guard let r: R = try? await APIClient.request("/auth/refresh", body: ["sessionId": sidStr]), r.ok else {
+                return nil
+            }
+            AppState.shared.authToken = r.token
+            try? KeychainStore.save(Data(r.token.utf8), account: "lmh.auth.token")
+            return r.token
+        }
+        inFlight = task
+        return await task.value
+    }
+}
 
 enum AuthAPI {
     struct SendCodeResult: Decodable { let ok: Bool; let expiresInSec: Int }

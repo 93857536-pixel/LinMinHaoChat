@@ -1,6 +1,6 @@
 /** 认证状态(React Context + localStorage 持久化 token) */
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { authApi } from './api';
+import { authApi, refreshAuthToken } from './api';
 import { ensureIdentityKeys, hasIdentity, type IdentityKeys } from './crypto/keys';
 
 interface Session {
@@ -31,20 +31,61 @@ export function useAuth() {
 
 const SESSION_KEY = 'lmh.session';
 
+/** 解析 JWT 的 exp(秒级时间戳);无法解析返回 null(不拦截,交给请求层 401 兜底) */
+function jwtExp(token: string): number | null {
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return typeof payload.exp === 'number' ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [identity, setIdentity] = useState<IdentityKeys | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const raw = localStorage.getItem(SESSION_KEY);
-        if (raw) setSession(JSON.parse(raw) as Session);
+        if (raw) {
+          const s = JSON.parse(raw) as Session;
+          setSession(s);
+          // 系统自动认证:启动即校验本地 JWT,过期则用 sessionId 静默换发新 JWT(30 天内免验证码)
+          const exp = jwtExp(s.token);
+          if (exp !== null && exp < Date.now() / 1000 + 120) {
+            const fresh = await refreshAuthToken();
+            if (fresh && !cancelled) {
+              const updated: Session = { ...s, token: fresh };
+              setSession(updated);
+              localStorage.setItem(SESSION_KEY, JSON.stringify(updated));
+            }
+          }
+        }
         if (await hasIdentity()) setIdentity(await ensureIdentityKeys());
       } catch { /* ignore */ }
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     })();
+    return () => { cancelled = true; };
+  }, []);
+
+  /* 请求层静默续签成功后(401→refresh→重试),同步刷新 React 会话态,避免后续请求继续用旧 token */
+  useEffect(() => {
+    const onRefreshed = (e: Event) => {
+      const tok = (e as CustomEvent<string>).detail;
+      if (!tok) return;
+      setSession((prev) => {
+        if (!prev) return prev;
+        const updated: Session = { ...prev, token: tok };
+        try { localStorage.setItem(SESSION_KEY, JSON.stringify(updated)); } catch { /* ignore */ }
+        return updated;
+      });
+    };
+    window.addEventListener('lmh:token-refreshed', onRefreshed);
+    return () => window.removeEventListener('lmh:token-refreshed', onRefreshed);
   }, []);
 
   const login = (s: Session) => {

@@ -14,16 +14,85 @@ export class ApiError extends Error {
   }
 }
 
+/* ---------- 静默续签(系统自动认证) ----------
+ * JWT 有效期 7 天;服务端 session 30 天(滑动续期)。
+ * 请求 401 时,用本地持久化的 sessionId 换发新 JWT 并重试一次 —— 用户全程无感,
+ * 30 天内(活跃使用则持续续期)无需再输验证码。
+ * 成功刷新后派发 'lmh:token-refreshed' 事件,AuthProvider 据此更新 React 会话态。
+ */
+const SESSION_KEY = 'lmh.session';
+let refreshInFlight: Promise<string | null> | null = null;
+
+async function silentRefresh(): Promise<string | null> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      const sid = raw ? (JSON.parse(raw) as { sessionId?: string }).sessionId : undefined;
+      if (!sid) return null;
+      const res = await fetch(BASE + '/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid }),
+      });
+      if (!res.ok) return null;
+      const j = await res.json();
+      if (!j?.token) return null;
+      try {
+        const curRaw = localStorage.getItem(SESSION_KEY);
+        if (curRaw) {
+          const cur = JSON.parse(curRaw) as Record<string, unknown>;
+          cur.token = j.token;
+          localStorage.setItem(SESSION_KEY, JSON.stringify(cur));
+        }
+      } catch { /* ignore */ }
+      window.dispatchEvent(new CustomEvent('lmh:token-refreshed', { detail: j.token }));
+      return j.token as string;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+export async function refreshAuthToken(): Promise<string | null> {
+  return silentRefresh();
+}
+
 async function request<T>(path: string, opts: { method?: string; body?: unknown; token?: string | null; raw?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-  if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
-  const res = await fetch(BASE + path, {
-    method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
+  const doFetch = (tok: string | null | undefined) => {
+    const h: Record<string, string> = {};
+    if (opts.body !== undefined) h['Content-Type'] = 'application/json';
+    if (tok) h['Authorization'] = `Bearer ${tok}`;
+    return fetch(BASE + path, {
+      method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
+      headers: h,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  };
+  const bodyStr = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+  const res = await doFetch(opts.token);
   if (!res.ok) {
+    // 401(JWT 过期):非认证/号码认证端点,且调用方带了 token → 静默续签后重试一次
+    if (res.status === 401 && opts.token && !path.startsWith('/auth/') && !path.startsWith('/pns/')) {
+      const fresh = await silentRefresh();
+      if (fresh && fresh !== opts.token) {
+        const res2 = await fetch(BASE + path, {
+          method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
+          headers: {
+            ...(bodyStr !== undefined ? { 'Content-Type': 'application/json' } : {}),
+            'Authorization': `Bearer ${fresh}`,
+          },
+          body: bodyStr,
+        });
+        if (res2.ok) {
+          if (opts.raw) return res2 as unknown as T;
+          return (await res2.json()) as T;
+        }
+      }
+    }
     let msg = res.statusText;
     let data: Record<string, unknown> | undefined;
     try {
@@ -46,6 +115,9 @@ export const authApi = {
   login: (body: { type: 'sms' | 'email'; target: string; code: string; deviceId?: string; ed25519Pub?: string; ecdhPub?: string }) =>
     request<{ ok: true; token: string; sessionId: string; user: { id: number; handle?: string } }>('/auth/login', { body }),
   logout: (sessionId: string) => request('/auth/logout', { body: { sessionId } }),
+  /** 静默续签:sessionId(30 天)→ 新 JWT(7 天);401 unauthorized = session 失效需重新登录 */
+  refresh: (sessionId: string) =>
+    request<{ ok: true; token: string; user: { id: number; handle?: string; nickname?: string } }>('/auth/refresh', { body: { sessionId } }),
 };
 
 /* ---------- 密钥 ---------- */
