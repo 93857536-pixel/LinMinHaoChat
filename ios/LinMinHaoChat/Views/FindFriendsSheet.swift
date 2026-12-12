@@ -158,17 +158,17 @@ struct FindFriendsSheet: View {
         busyUserId = u.userId
         defer { busyUserId = nil }
         do {
-            // 对方公钥缺失时自动等待(对方开一次 App 即同步),轮询 15s
+            // 对方公钥缺失时自动等待(对方开一次 App 即同步),轮询最多 2 分钟
             var peerKeys = try await KeysAPI.getUserKeys(u.userId, token: token)
             var attempts = 0
-            while peerKeys.devices.isEmpty, attempts < 5 {
+            while peerKeys.devices.isEmpty, attempts < 40 {
                 attempts += 1
-                errorText = "聊天:正在等待对方设备同步公钥…(对方打开一次 App 即自动同步)"
+                errorText = "聊天:正在等待对方设备同步公钥…(已等 \(attempts * 3)s,对方打开一次 App 即自动同步)"
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 peerKeys = try await KeysAPI.getUserKeys(u.userId, token: token)
             }
             guard !peerKeys.devices.isEmpty else {
-                errorText = "聊天:对方设备尚未同步公钥(对方打开一次 App 即会自动同步),请稍后再试"
+                errorText = "聊天:等了 2 分钟仍未拿到对方公钥。请让对方打开一次本 App(会自动上传公钥),再点「聊天」重试"
                 return
             }
             guard let myIdentity = IdentityStore.load() else {

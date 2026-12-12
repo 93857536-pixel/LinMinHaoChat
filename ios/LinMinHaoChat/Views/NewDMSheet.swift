@@ -22,16 +22,71 @@ struct NewDMSheet: View {
     let onCreated: (String, String) -> Void
     /// 可选:成功后记住常用联系人(通讯录 Tab 传入)
     var onRemembered: ((Int, String) -> Void)? = nil
+    /// 自动发起:三点菜单「发起聊天」传入对方名字,打开即自动 ECDH 建房,不进任何输入界面
+    var autoStartName: String? = nil
 
-    init(prefillUserId: String = "", onCreated: @escaping (String, String) -> Void, onRemembered: ((Int, String) -> Void)? = nil) {
+    init(prefillUserId: String = "", autoStartName: String? = nil, onCreated: @escaping (String, String) -> Void, onRemembered: ((Int, String) -> Void)? = nil) {
         _peerIdInput = State(initialValue: prefillUserId)
         self.onCreated = onCreated
         self.onRemembered = onRemembered
+        self.autoStartName = autoStartName
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
+            Group {
+                if autoStartName != nil {
+                    // 三点菜单直达:纯进度页,不露任何输入框
+                    VStack(spacing: 16) {
+                        Spacer()
+                        if let errorMessage {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.largeTitle)
+                                .foregroundStyle(.orange)
+                            Text(errorMessage)
+                                .font(.subheadline)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 40)
+                            Button("重试") {
+                                if let name = autoStartName, let uid = Int(peerIdInput), uid > 0 {
+                                    Task { await startDM(userId: uid, name: name) }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                        } else {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text("正在与 \(autoStartName ?? "") 建立加密会话…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                } else {
+                    pickerView
+                }
+            }
+            .navigationTitle("新建私聊")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .task {
+                loadFriends()
+                // 三点菜单「发起聊天」:已知对方 ID+名字,打开即自动建房(不进输入界面)
+                if let name = autoStartName, let uid = Int(peerIdInput), uid > 0 {
+                    await startDM(userId: uid, name: name)
+                }
+            }
+        }
+    }
+
+    /// 搜索/好友选择界面(常规「新建私聊」入口)
+    private var pickerView: some View {
+        VStack(spacing: 12) {
                 // 搜索框
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -140,15 +195,6 @@ struct NewDMSheet: View {
 
                 Spacer()
             }
-            .navigationTitle("新建私聊")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-            }
-            .task { loadFriends() }
-        }
     }
 
     /// 行模型:好友/搜索结果统一展示(避免两个 API 类型的协议化冲突)
@@ -224,19 +270,19 @@ struct NewDMSheet: View {
         }
         do {
             // 1. 拉对方设备公钥(对方公钥缺失时自动等待:对方打开一次 App 即自动同步,
-            //    这里轮询 15s,期间提示"正在等待",对方一开 App 立刻就能建房,无需手动重试)
+            //    这里轮询最多 2 分钟,期间提示"正在等待",对方一开 App 立刻就能建房,无需手动重试)
             var peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
             var attempts = 0
-            while peerKeys.devices.isEmpty, attempts < 5 {
+            while peerKeys.devices.isEmpty, attempts < 40 {
                 attempts += 1
-                errorMessage = "正在等待对方设备同步公钥…(对方打开一次 App 即自动同步,无需操作)"
+                errorMessage = "正在等待对方设备同步公钥…(已等 \(attempts * 3)s,对方打开一次 App 即自动同步,无需操作)"
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard !Task.isCancelled else { break }
                 peerKeys = try await KeysAPI.getUserKeys(userId, token: token)
             }
             guard !peerKeys.devices.isEmpty else {
                 busyUserId = nil
-                errorMessage = "对方设备尚未同步公钥(对方打开一次 App 即会自动同步),请稍后再试"
+                errorMessage = "等了 2 分钟仍未拿到对方公钥。请让对方打开一次本 App(会自动上传公钥,无需任何操作),然后点「重试」"
                 return
             }
             // 2. 生成交换密钥 + 双向包装

@@ -11,6 +11,7 @@ struct ContactsTab: View {
     @State private var findQuery: String?
     @State private var showFindFriends = false
     @State private var dmPrefill = ""
+    @State private var dmPrefillName = ""
     @State private var showNewDM = false
 
     var body: some View {
@@ -73,6 +74,7 @@ struct ContactsTab: View {
                                 Menu {
                                     Button("发起聊天") {
                                         dmPrefill = String(c.userId)
+                                        dmPrefillName = c.name
                                         showNewDM = true
                                     }
                                     .disabled(!appState.isLoggedIn)
@@ -106,6 +108,7 @@ struct ContactsTab: View {
                         }
                         Button {
                             dmPrefill = ""
+                            dmPrefillName = ""
                             showNewDM = true
                         } label: {
                             Label("发起聊天", systemImage: "bubble.left.and.bubble.right")
@@ -120,8 +123,13 @@ struct ContactsTab: View {
                 FindFriendsSheet()
                     .environmentObject(appState)
             }
-            .sheet(isPresented: $showNewDM) {
-                NewDMSheet(prefillUserId: dmPrefill) { _, _ in
+            .sheet(isPresented: $showNewDM, onDismiss: {
+                // 复位,避免下次从「+ → 发起聊天」误触发自动发起
+                dmPrefill = ""
+                dmPrefillName = ""
+            }) {
+                NewDMSheet(prefillUserId: dmPrefill,
+                           autoStartName: dmPrefillName.isEmpty ? nil : dmPrefillName) { _, _ in
                     // 跳转由宿主的 loadRooms/刷新处理
                 } onRemembered: { uid, name in
                     store.remember(userId: uid, name: name)
@@ -162,6 +170,7 @@ struct ContactsTab: View {
             Menu {
                 Button("发起聊天") {
                     dmPrefill = String(f.userId)
+                    dmPrefillName = f.displayName
                     showNewDM = true
                 }
                 Button("删除好友", role: .destructive) {
