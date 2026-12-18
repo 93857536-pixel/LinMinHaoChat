@@ -232,8 +232,8 @@ struct ChatView: View {
                     }.padding(.horizontal)
             }
             
-            // 输入栏
-            HStack(alignment: .bottom, spacing: 10) {
+            // 输入栏(v46: .bottom→.center 让附件/林币菜单与气泡垂直居中;统一 38×38 帧对齐发送键)
+            HStack(alignment: .center, spacing: 10) {
             // 「+」菜单: 拍照 / 视频 / 文件
             Menu("附件") {
                 Button { showPicker = true } label: { Label("拍照 / 相册", systemImage: "camera") }
@@ -244,6 +244,7 @@ struct ChatView: View {
                     showFilePicker = true
                 } label: { Label("文件", systemImage: "doc") }
             }
+            .frame(width: 40, height: 38)
 
             // 「林币」菜单: 发红包(群) / 转账(私聊)
             Menu {
@@ -261,6 +262,7 @@ struct ChatView: View {
                     .font(.system(size: 20))
                     .foregroundStyle(Color.orange)
             }
+            .frame(width: 38, height: 38)
                 
                 // 文本输入(输入时发 typing 帧,对方显示"正在输入")
                 TextField("加密消息", text: $inputText, axis: .vertical).lineLimit(1...5).focused($inputFocused).lmhChatInputBubble()
