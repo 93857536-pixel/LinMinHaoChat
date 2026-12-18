@@ -514,7 +514,8 @@ enum ChatAPI {
 
     static func createRoom(type: String, memberIds: [Int], nameEnc: String?, wrappedKeys: [WrappedKeyEntry], token: String) async throws -> CreateResult {
         let payload = CreateRoomPayload(type: type, memberIds: memberIds, nameEnc: nameEnc, wrappedKeys: wrappedKeys)
-        try await APIClient.request("/chat/rooms", body: payload, token: token)
+        let result: CreateResult = try await APIClient.request("/chat/rooms", body: payload, token: token)
+        return result
     }
 
     /// 会话详情
