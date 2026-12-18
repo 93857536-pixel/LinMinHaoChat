@@ -64,7 +64,14 @@ enum APIClient {
             if let encodable = body as? any Encodable, !(body is [String: Any]) {
                 req.httpBody = try JSONEncoder().encode(encodable)
             } else {
-                req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                // 防御层:JSONSerialization.data(withJSONObject:) 碰到 Swift struct/Optional 盒子会抛
+                // Objective-C 异常 —— Swift 的 try/try? 接不住 NSException,进程直接 SIGABRT。
+                // 先递归校验 body 全树都是合法 JSON 值(NSString/NSNumber/NSArray/NSDictionary/NSNull),
+                // 不合法就抛 Swift 错误让调用方 catch 优雅降级,杜绝闪退。
+                guard let data = try Self.jsonSafeData(with: body) else {
+                    throw ApiError(status: -2, message: "请求体含不可 JSON 序列化值(\(String(describing: type(of: body))))")
+                }
+                req.httpBody = data
             }
         }
         if let token {
@@ -83,6 +90,33 @@ enum APIClient {
             req.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
             return try await sendRaw(req)
         }
+    }
+
+    /// JSONSerialization 安全序列化工具:
+    /// `data(withJSONObject:)` 对非 JSON 兼容值(Swift struct、Optional 盒子等)会抛
+    /// Objective-C 异常 —— 该异常发生在 C++/ObjC 层,Swift 的 try/try? 无法捕获,
+    /// 进程直接 abort(SIGABRT,表现为"一开就闪退")。
+    /// 这里先递归做纯 Swift 侧校验,合法才调 JSONSerialization,不合法返回 nil 由调用方降级。
+    private static func jsonSafeData(with object: Any) -> Data? {
+        func isSafe(_ v: Any) -> Bool {
+            switch v {
+            case is String, is Int, is Int8, is Int16, is Int32, is Int64,
+                 is UInt8, is UInt16, is UInt32, is UInt64, is Double, is Float,
+                 is Bool, is NSNumber, is NSNull:
+                return true
+            case let arr as [Any]:
+                return arr.allSatisfy(isSafe)
+            case let dict as [String: Any]:
+                return dict.allSatisfy { _, v in isSafe(v) }
+            // 其余任何类型(Swift struct、裸 Optional 盒子、Date、Data 等)一律视为不安全,
+            // 交由 JSONSerialization 会抛 ObjC 异常的那条路径之前就被拦下。
+            default:
+                return false
+            }
+        }
+        guard isSafe(object) else { return nil }
+        // 到这里 object 已确认全树合法,调用不会抛 ObjC 异常
+        return (try? JSONSerialization.data(withJSONObject: object, options: []))
     }
 
     /// 原字节请求(附件上传/下载)
@@ -467,13 +501,20 @@ enum ChatAPI {
     }
 
     /// 创建会话(dm/group)。wrappedKeys: [{userId, deviceId, wrappedKey}]
+    /// 创建会话(dm/group)。body 走 Encodable payload → JSONEncoder:
+    /// JSONSerialization 无法处理 Swift struct 数组([WrappedKeyEntry])与 nil 的 Optional 盒子,
+    /// 混进 [String: Any] 会抛 Objective-C 异常(Swift try/try? 接不住 → 进程 SIGABRT,v44 首次开私聊闪退根因)。
+    struct CreateRoomPayload: Encodable {
+        let type: String
+        let memberIds: [Int]
+        /// 房间名密文;nil 时 JSONEncoder 自动省略该键(服务端接受缺失,存 null)
+        let nameEnc: String?
+        let wrappedKeys: [WrappedKeyEntry]   // 已 Encodable,键名 userId/deviceId/wrappedKey 与服务端一致
+    }
+
     static func createRoom(type: String, memberIds: [Int], nameEnc: String?, wrappedKeys: [WrappedKeyEntry], token: String) async throws -> CreateResult {
-        try await APIClient.request("/chat/rooms", body: [
-            "type": type,
-            "memberIds": memberIds,
-            "nameEnc": nameEnc,
-            "wrappedKeys": wrappedKeys,
-        ], token: token)
+        let payload = CreateRoomPayload(type: type, memberIds: memberIds, nameEnc: nameEnc, wrappedKeys: wrappedKeys)
+        try await APIClient.request("/chat/rooms", body: payload, token: token)
     }
 
     /// 会话详情
