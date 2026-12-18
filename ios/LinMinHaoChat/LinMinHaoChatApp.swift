@@ -11,8 +11,6 @@ struct LinMinHaoChatApp: App {
         // 设置通知代理
         UNUserNotificationCenter.current().delegate = NotificationManager.shared
         #if DEBUG
-        // XCUITest 可点行注入(仅 DEBUG;-lmhSeedContacts)
-        CommonContactsStore.seedForUITestIfNeeded()
         // 截图验收直达「通讯录」(仅 DEBUG;-lmhStartContacts),免去模拟器无法注入触摸的问题
         if CommandLine.arguments.contains("-lmhStartContacts") {
             AppState.shared.activeTab = .contacts

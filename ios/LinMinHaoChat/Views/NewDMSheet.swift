@@ -20,15 +20,12 @@ struct NewDMSheet: View {
 
     /// 创建成功回调(传回 roomId + 本地显示名),由宿主决定是否跳转
     let onCreated: (String, String) -> Void
-    /// 可选:成功后记住常用联系人(通讯录 Tab 传入)
-    var onRemembered: ((Int, String) -> Void)? = nil
     /// 自动发起:三点菜单「发起聊天」传入对方名字,打开即自动 ECDH 建房,不进任何输入界面
     var autoStartName: String? = nil
 
-    init(prefillUserId: String = "", autoStartName: String? = nil, onCreated: @escaping (String, String) -> Void, onRemembered: ((Int, String) -> Void)? = nil) {
+    init(prefillUserId: String = "", autoStartName: String? = nil, onCreated: @escaping (String, String) -> Void) {
         _peerIdInput = State(initialValue: prefillUserId)
         self.onCreated = onCreated
-        self.onRemembered = onRemembered
         self.autoStartName = autoStartName
     }
 
@@ -275,7 +272,6 @@ struct NewDMSheet: View {
             errorMessage = nil
             let label = name.isEmpty ? "账号 \(userId)" : name
             appState.chatListVersion += 1
-            onRemembered?(userId, label)
             busyUserId = nil
             dismiss()
             onCreated(room.id, label)

@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// 通讯录 Tab —— 服务端好友系统为主,本机常用联系人为辅。
-/// 未登录:仅本机联系人与发起聊天;已登录:多「我的好友」「查找」入口。
+/// 通讯录 Tab —— 服务端好友系统。
+/// 未登录:仅发起聊天;已登录:多「我的好友」「查找」入口。
 struct ContactsTab: View {
     @EnvironmentObject private var appState: AppState
-    @ObservedObject private var store = CommonContactsStore.shared
 
     @State private var friends: [FriendsAPI.Friend] = []
     @State private var loadingFriends = false
@@ -62,51 +61,6 @@ struct ContactsTab: View {
                         .onDelete { deleteFriends(at: $0) }
                     }
                 }
-
-                // 本机常用联系人(离线可用,仅本机存储)
-                if !store.contacts.isEmpty {
-                    Section("常用联系人(本机)") {
-                        ForEach(store.contacts) { c in
-                            HStack(spacing: 12) {
-                                Button {
-                                    startChat(userId: c.userId, name: c.name)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        ChatAvatar(label: c.name, isGroup: false)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(c.name)
-                                            Text("ID \(c.userId)")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer(minLength: 0)
-                                        if dmBusyUserId == c.userId {
-                                            ProgressView().controlSize(.small)
-                                        } else {
-                                            // 微信式可点行的视觉提示(同时是「装的是新版」的一眼判据)
-                                            Image(systemName: "chevron.right")
-                                                .font(.footnote.weight(.semibold))
-                                                .foregroundStyle(.tertiary)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                // ⚠️ 不要把 isLoggedIn 放进 disabled:禁用 = 点击完全静默无反馈,
-                                // 用户只会觉得「点了没反应」。未登录交给 startChat 弹提示。
-                                .disabled(dmBusyUserId != nil)
-                                .accessibilityIdentifier("contactRow-\(c.userId)")
-
-                                Menu {
-                                    Button("删除", role: .destructive) { store.remove(c) }
-                                } label: {
-                                    Image(systemName: "ellipsis")
-                                }
-                            }
-                        }
-                        .onDelete { store.remove(at: $0) }
-                    }
-                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("通讯录")
@@ -152,8 +106,6 @@ struct ContactsTab: View {
                            autoStartName: dmPrefillName.isEmpty ? nil : dmPrefillName) { roomId, _ in
                     // 微信式:建好会话直接进聊天页
                     appState.openChat(roomId: roomId)
-                } onRemembered: { uid, name in
-                    store.remember(userId: uid, name: name)
                 }
                 .environmentObject(appState)
             }
@@ -212,7 +164,6 @@ struct ContactsTab: View {
                 ) { msg in
                     dmProgress = msg
                 }
-                store.remember(userId: userId, name: name)
                 // 切 Tab + push 会话(由 ChatsTab 消费 pendingRoomId)
                 appState.openChat(roomId: room.id)
             } catch {
