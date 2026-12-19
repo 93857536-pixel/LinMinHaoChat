@@ -378,6 +378,8 @@ struct CoinsView: View {
                 rechargeQR(name: "RechargeWechatQR", hint: "微信扫一扫 · 付款后把订单号发给管理员")
             } else if cChannel == "alipay" {
                 rechargeQR(name: "RechargeAlipayQR", hint: "支付宝扫一扫 · 付款后把订单号发给管理员")
+            } else {
+                rechargeBankCard()
             }
             TextField("充值金额(林币)", text: $cAmount)
                 .keyboardType(.numberPad).lmhFieldBox()
@@ -392,6 +394,41 @@ struct CoinsView: View {
                 Text("订单号:\(o)").font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// 银行卡收款信息(2026-12-19): 中国工商银行借记卡, 转账后管理员对账入账
+    private static let bankName = "中国工商银行"
+    private static let bankCardNo = "6212251408004626046"
+
+    @ViewBuilder
+    private func rechargeBankCard() -> some View {
+        let hint = "银行卡转账后 · 把订单号发给管理员对账"
+        VStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("收款银行")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(Self.bankName)
+                    .font(.callout.weight(.semibold))
+                Text("收款卡号")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(Self.bankCardNo)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .lmhFieldBox()
+            Button {
+                UIPasteboard.general.string = Self.bankCardNo
+            } label: {
+                Label("复制卡号", systemImage: "doc.on.doc").font(.caption)
+            }
+            .buttonStyle(.bordered)
+            Text(hint)
+                .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     /// 收款二维码展示(扫码付款, 人工对账入账)
