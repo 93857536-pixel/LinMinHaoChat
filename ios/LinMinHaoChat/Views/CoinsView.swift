@@ -373,6 +373,12 @@ struct CoinsView: View {
                 Text("银行卡").tag("bank")
             }
             .pickerStyle(.segmented)
+            // 收款码(2026-12-19): 微信/支付宝对应各自的收款二维码, 扫码付款后管理员对账入账
+            if cChannel == "wechat" {
+                rechargeQR(name: "RechargeWechatQR", hint: "微信扫一扫 · 付款后把订单号发给管理员")
+            } else if cChannel == "alipay" {
+                rechargeQR(name: "RechargeAlipayQR", hint: "支付宝扫一扫 · 付款后把订单号发给管理员")
+            }
             TextField("充值金额(林币)", text: $cAmount)
                 .keyboardType(.numberPad).lmhFieldBox()
             Button {
@@ -386,6 +392,24 @@ struct CoinsView: View {
                 Text("订单号:\(o)").font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// 收款二维码展示(扫码付款, 人工对账入账)
+    @ViewBuilder
+    private func rechargeQR(name: String, hint: String) -> some View {
+        VStack(spacing: 6) {
+            Image(name)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(maxWidth: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+            Text(hint)
+                .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func btn(_ label: String, action: @escaping () -> Void) -> some View {
