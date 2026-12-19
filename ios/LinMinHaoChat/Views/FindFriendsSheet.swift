@@ -96,6 +96,7 @@ struct FindFriendsSheet: View {
             }
             .navigationTitle("查找好友")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }

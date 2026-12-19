@@ -48,6 +48,7 @@ struct TempRoomView: View {
             }
         }
         .navigationTitle("临时聊天")
+        .lmhKeyboardCloseBar()
         .navigationDestination(item: $activeSession) { session in
             TempChatView(session: session)
         }

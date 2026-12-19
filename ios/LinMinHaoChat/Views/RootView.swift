@@ -39,9 +39,11 @@ struct RootView: View {
         }
         .tint(.blue)
         .fullScreenCover(item: $activeInvite) { req in
-            InviteChatView(inviteId: req.inviteId, sessionKeyB64url: req.sessionKeyB64url, accountMode: req.accountMode)
-                .environmentObject(appState)
-                .onDisappear { activeInvite = nil }
+            NavigationStack {
+                InviteChatView(inviteId: req.inviteId, sessionKeyB64url: req.sessionKeyB64url, accountMode: req.accountMode)
+                    .environmentObject(appState)
+                    .onDisappear { activeInvite = nil }
+            }
         }
         .onChange(of: inviteSession.pending) { _, req in
             // App.onOpenURL / 外部入口写入 pending → 全屏盖层进入邀请聊天

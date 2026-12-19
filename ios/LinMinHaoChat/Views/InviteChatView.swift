@@ -39,6 +39,7 @@ struct InviteChatView: View {
         }
         .navigationTitle("邀请聊天")
         .navigationBarTitleDisplayMode(.inline)
+        .lmhKeyboardCloseBar()
         .task { await viewModel.start() }
         .onDisappear { viewModel.leave() }
         .alert("错误", isPresented: .constant(viewModel.errorMessage != nil)) {

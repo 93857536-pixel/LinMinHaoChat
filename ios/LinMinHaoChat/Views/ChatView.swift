@@ -306,6 +306,7 @@ struct ChatView: View {
             }.padding(.horizontal, 12).padding(.vertical, 8)
         }
         .navigationTitle("加密聊天").navigationBarTitleDisplayMode(.inline)
+        .lmhKeyboardCloseBar()
         .toolbar { 
             if roomType == "group" {
                 ToolbarItem(placement: .principal) { Text(roomLabel).font(.headline).lineLimit(1) }
@@ -643,6 +644,7 @@ struct ChatView: View {
             }
             .navigationTitle("发林币红包")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { showRedpackSheet = false }
@@ -674,6 +676,7 @@ struct ChatView: View {
             }
             .navigationTitle("转账给 \(roomLabel)")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { showTransferSheet = false }

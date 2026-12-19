@@ -111,6 +111,7 @@ struct TempChatView: View {
         }
         .navigationTitle("临时聊天")
         .navigationBarTitleDisplayMode(.inline)
+        .lmhKeyboardCloseBar()
         .task { await viewModel.start() }
         .onDisappear { viewModel.leave() }
     }

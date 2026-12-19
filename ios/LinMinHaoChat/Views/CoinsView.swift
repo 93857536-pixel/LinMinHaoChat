@@ -138,6 +138,7 @@ struct CoinsView: View {
             }
         }
         .navigationTitle("林币")
+        .lmhKeyboardCloseBar()
         .onAppear {
             Task {
                 await load(token)

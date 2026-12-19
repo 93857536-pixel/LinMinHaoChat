@@ -384,8 +384,10 @@ struct MeTab: View {
             .navigationTitle("我的")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showLogin) {
-                LoginView(preferRegister: false)
-                    .environmentObject(appState)
+                NavigationStack {
+                    LoginView(preferRegister: false)
+                        .environmentObject(appState)
+                }
             }
             .sheet(isPresented: $showLogSheet) {
                 LogContentView(logContent: logContent)
@@ -644,6 +646,7 @@ struct NicknameEditSheet: View {
             }
             .navigationTitle("修改账号名称")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -753,6 +756,7 @@ struct CredentialBindSheet: View {
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -861,6 +865,7 @@ struct KeyExportView: View {
             }
             .navigationTitle("导出身份包")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -948,6 +953,7 @@ struct KeyImportView: View {
             }
             .navigationTitle("导入身份包")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

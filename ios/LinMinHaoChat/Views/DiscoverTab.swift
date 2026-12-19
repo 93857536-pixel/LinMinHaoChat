@@ -104,6 +104,7 @@ struct DiscoverTab: View {
             .listStyle(.insetGrouped)
             .navigationTitle("发现")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .sheet(isPresented: $showTempChat) {
                 NavigationStack {
                     TempRoomView()
@@ -114,8 +115,10 @@ struct DiscoverTab: View {
                 InviteCreateSheet()
             }
             .fullScreenCover(item: $joinTarget) { target in
-                InviteChatView(inviteId: target.inviteId, sessionKeyB64url: target.key)
-                    .environmentObject(appState)
+                NavigationStack {
+                    InviteChatView(inviteId: target.inviteId, sessionKeyB64url: target.key)
+                        .environmentObject(appState)
+                }
             }
         }
     }

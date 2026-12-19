@@ -69,6 +69,7 @@ struct MemberManageView: View {
             }
             .navigationTitle("成员管理")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 if viewModel.isCreator {
                     ToolbarItem(placement: .primaryAction) {
@@ -286,6 +287,7 @@ struct AddMemberSheet: View {
             }
             .navigationTitle("添加成员")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -324,6 +326,7 @@ struct GroupNameEditSheet: View {
             }
             .navigationTitle("修改群名称")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }

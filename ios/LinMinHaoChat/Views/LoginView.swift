@@ -78,6 +78,8 @@ struct LoginView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(isRegisterMode ? "注册" : "登录")
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .lmhKeyboardCloseBar()
         // 进登录页/切账号类型时后台预取号(accelerateLoginPage),授权页秒弹;
         // 真机+蜂窝环境才有意义,模拟器自动跳过(oneTapUnavailable)
         .task(id: isEmail) { await prepareOneTap() }

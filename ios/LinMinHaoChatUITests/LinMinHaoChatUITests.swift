@@ -96,4 +96,28 @@ final class LinMinHaoChatUITests: XCTestCase {
         }
     }
 
+    /// 测试4(2026-12-19 用户反馈): 键盘弹出后可通过键盘上方「关闭键盘」按钮收起
+    func testKeyboardCloseButtonDismissesKeyboard() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        let loginBtn = app.buttons["登录 / 注册"]
+        XCTAssertTrue(loginBtn.waitForExistence(timeout: 8), "登录/注册按钮不存在")
+        loginBtn.tap()
+
+        let field = app.textFields["邮箱地址"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "邮箱输入框不存在")
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "键盘未弹出")
+
+        let close = app.buttons["关闭键盘"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5), "键盘上方没有「关闭键盘」按钮")
+        close.tap()
+
+        let gone = NSPredicate(format: "exists == false")
+        let exp = expectation(for: gone, evaluatedWith: app.keyboards.firstMatch)
+        let r = XCTWaiter.wait(for: [exp], timeout: 5)
+        XCTAssertEqual(r, .completed, "点「关闭键盘」后键盘没有收起")
+    }
+
 }

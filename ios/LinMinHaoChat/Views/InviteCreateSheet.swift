@@ -93,6 +93,7 @@ struct InviteCreateSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("创建邀请聊天")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }

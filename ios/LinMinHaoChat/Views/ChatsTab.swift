@@ -143,12 +143,16 @@ struct ChatsTab: View {
             InviteCreateSheet()
         }
         .sheet(isPresented: $showTempChat) {
-            TempRoomView()
-                .environmentObject(appState)
+            NavigationStack {
+                TempRoomView()
+                    .environmentObject(appState)
+            }
         }
         .sheet(isPresented: $showLogin) {
-            LoginView(preferRegister: false)
-                .environmentObject(appState)
+            NavigationStack {
+                LoginView(preferRegister: false)
+                    .environmentObject(appState)
+            }
         }
         .sheet(isPresented: $showFindFriends) {
             FindFriendsSheet()

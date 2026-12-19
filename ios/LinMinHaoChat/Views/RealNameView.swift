@@ -128,6 +128,7 @@ struct RealNameView: View {
             }
             .navigationTitle("实名认证")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }

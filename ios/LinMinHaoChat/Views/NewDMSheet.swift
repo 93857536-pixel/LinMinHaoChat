@@ -66,6 +66,7 @@ struct NewDMSheet: View {
             }
             .navigationTitle("新建私聊")
             .navigationBarTitleDisplayMode(.inline)
+            .lmhKeyboardCloseBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
