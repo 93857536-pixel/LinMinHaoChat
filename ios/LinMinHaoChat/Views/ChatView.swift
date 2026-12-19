@@ -448,11 +448,26 @@ struct ChatView: View {
             let upload = try await AttachmentAPI.upload(roomId: session.roomId, mimeType: mime, data: encData, token: token)
             let attMeta = "{\"f\":{\"attId\":\"\(upload.attId)\",\"name\":\"\(filename)\",\"size\":\(data.count),\"mime\":\"\(mime)\"}}"
             let plainMeta = "{\"attId\":\"\(upload.attId)\",\"mime\":\"\(mime)\",\"size\":\(data.count)}"
-            let targetSeq = viewModel.nextSeq
-            let encMsg = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: attMeta, roomId: session.roomId, seq: targetSeq, ts: ts)
-            let r = try await ChatAPI.send(session.roomId, iv: encMsg.iv, cipher: encMsg.ct, seq: targetSeq, ts: ts, kind: "attachment", meta: plainMeta, token: token)
+            // 409 seq 冲突: 对齐服务端期望序号后重新加密再发, 最多 3 次(与 web 一致)
+            var r: ChatAPI.SendResult?
+            for _ in 0..<3 {
+                let targetSeq = viewModel.nextSeq
+                let encMsg = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: attMeta, roomId: session.roomId, seq: targetSeq, ts: ts)
+                do {
+                    r = try await ChatAPI.send(session.roomId, iv: encMsg.iv, cipher: encMsg.ct, seq: targetSeq, ts: ts, kind: "attachment", meta: plainMeta, token: token)
+                    break
+                } catch let e as ApiError where e.status == 409 {
+                    if let expected = e.data?["seq"] as? Int {
+                        viewModel.nextSeq = expected
+                        continue
+                    }
+                    throw e
+                }
+            }
+            guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             let attInfo = DecryptedMsg.AttachmentInfo(attId: upload.attId, name: filename, size: data.count, mime: mime)
             viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true, text: filename, ts: r.ts, kind: "attachment", att: attInfo, isRead: true))
+            viewModel.nextSeq = r.seq + 1
             viewModel.updatePreview()
         } catch {
             errorMessage = "文件发送失败: \(error.localizedDescription)"
@@ -513,12 +528,26 @@ struct ChatView: View {
             let upload = try await AttachmentAPI.upload(roomId: session.roomId, mimeType: "audio/aac", data: encData, token: token)
             let attMeta = "{\"f\":{\"attId\":\"\(upload.attId)\",\"name\":\"voice.m4a\",\"size\":\(data.count),\"mime\":\"audio/aac\",\"duration\":\(duration)}}"
             let plainMeta = "{\"attId\":\"\(upload.attId)\",\"mime\":\"audio/aac\",\"size\":\(data.count),\"duration\":\(duration)}"
-            let targetSeq = viewModel.nextSeq
-            let encMsg = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: attMeta, roomId: session.roomId, seq: targetSeq, ts: ts)
-            let r = try await ChatAPI.send(session.roomId, iv: encMsg.iv, cipher: encMsg.ct, seq: targetSeq, ts: ts, kind: "attachment", meta: plainMeta, token: token)
+            // 409 seq 冲突: 对齐服务端期望序号后重新加密再发, 最多 3 次(与 web 一致)
+            var r: ChatAPI.SendResult?
+            for _ in 0..<3 {
+                let targetSeq = viewModel.nextSeq
+                let encMsg = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: attMeta, roomId: session.roomId, seq: targetSeq, ts: ts)
+                do {
+                    r = try await ChatAPI.send(session.roomId, iv: encMsg.iv, cipher: encMsg.ct, seq: targetSeq, ts: ts, kind: "attachment", meta: plainMeta, token: token)
+                    break
+                } catch let e as ApiError where e.status == 409 {
+                    if let expected = e.data?["seq"] as? Int {
+                        viewModel.nextSeq = expected
+                        continue
+                    }
+                    throw e
+                }
+            }
+            guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             let attInfo = DecryptedMsg.AttachmentInfo(attId: upload.attId, name: "voice.m4a", size: data.count, mime: "audio/aac", duration: duration)
             viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true, text: "🎙️ 语音 (\(Int(recordDuration))s)", ts: r.ts, kind: "attachment", att: attInfo, isRead: true))
-            viewModel.nextSeq = r.seq
+            viewModel.nextSeq = r.seq + 1
             viewModel.updatePreview()
         } catch {
             errorMessage = "语音发送失败: \(error.localizedDescription)"
@@ -902,13 +931,32 @@ struct ChatView: View {
         
         do {
             let ts = TimeUtil.nowMs
-            let targetSeq = viewModel.nextSeq
             let forwardedText = "↪ 转发: \(msg.text)"
-            let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey,
-                                                       plaintext: MessageCrypto.encodeMessageBody(text: forwardedText),
-                                                       roomId: targetRoomId, seq: targetSeq, ts: ts)
-            let r = try await ChatAPI.send(targetRoomId, iv: enc.iv, cipher: enc.ct,
-                                           seq: targetSeq, ts: ts, kind: "msg", token: token)
+            // seq 起点用目标房间的 lastSeq(当前房间的本地水位对目标房无效,直接用会 409);
+            // 取不到(如网络抖动)则退回本地 1,靠下面的 409 对齐循环兜底
+            var targetSeq = 1
+            if let room = try? await ChatAPI.room(targetRoomId, token: token) {
+                targetSeq = room.room.lastSeq + 1
+            }
+            // 409 seq 冲突: 以服务端期望 seq 对齐后重新加密再发, 最多 3 次(与 web 一致)
+            var r: ChatAPI.SendResult?
+            for _ in 0..<3 {
+                let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey,
+                                                           plaintext: MessageCrypto.encodeMessageBody(text: forwardedText),
+                                                           roomId: targetRoomId, seq: targetSeq, ts: ts)
+                do {
+                    r = try await ChatAPI.send(targetRoomId, iv: enc.iv, cipher: enc.ct,
+                                               seq: targetSeq, ts: ts, kind: "msg", token: token)
+                    break
+                } catch let e as ApiError where e.status == 409 {
+                    if let expected = e.data?["seq"] as? Int {
+                        targetSeq = expected
+                        continue
+                    }
+                    throw e
+                }
+            }
+            guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             
             viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
                                                    text: forwardedText, ts: r.ts, kind: "msg"))
@@ -938,12 +986,26 @@ struct ChatView: View {
             let upload = try await AttachmentAPI.upload(roomId: session.roomId, mimeType: "image/jpeg", data: encData, token: token)
             let attMeta = "{\"f\":{\"attId\":\"\(upload.attId)\",\"name\":\"image.jpg\",\"size\":\(data.count),\"mime\":\"image/jpeg\"}}"
             let plainMeta = "{\"attId\":\"\(upload.attId)\",\"mime\":\"image/jpeg\",\"size\":\(data.count)}"
-            let targetSeq = viewModel.nextSeq
-            let encMsg = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: attMeta, roomId: session.roomId, seq: targetSeq, ts: ts)
-            let r = try await ChatAPI.send(session.roomId, iv: encMsg.iv, cipher: encMsg.ct, seq: targetSeq, ts: ts, kind: "attachment", meta: plainMeta, token: token)
+            // 409 seq 冲突: 对齐服务端期望序号后重新加密再发, 最多 3 次(与 web 一致)
+            var r: ChatAPI.SendResult?
+            for _ in 0..<3 {
+                let targetSeq = viewModel.nextSeq
+                let encMsg = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: attMeta, roomId: session.roomId, seq: targetSeq, ts: ts)
+                do {
+                    r = try await ChatAPI.send(session.roomId, iv: encMsg.iv, cipher: encMsg.ct, seq: targetSeq, ts: ts, kind: "attachment", meta: plainMeta, token: token)
+                    break
+                } catch let e as ApiError where e.status == 409 {
+                    if let expected = e.data?["seq"] as? Int {
+                        viewModel.nextSeq = expected
+                        continue
+                    }
+                    throw e
+                }
+            }
+            guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             let attInfo = DecryptedMsg.AttachmentInfo(attId: upload.attId, name: "image.jpg", size: data.count, mime: "image/jpeg")
             viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true, text: "📷 图片", ts: r.ts, kind: "attachment", att: attInfo, isRead: true))
-            viewModel.nextSeq = r.seq; viewModel.updatePreview()
+            viewModel.nextSeq = r.seq + 1; viewModel.updatePreview()
         } catch { errorMessage = "附件发送失败: \(error.localizedDescription)" }
     }
 }

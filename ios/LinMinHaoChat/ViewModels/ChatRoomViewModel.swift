@@ -419,34 +419,38 @@ final class ChatRoomViewModel: ObservableObject {
     func sendCoinCard(_ card: CoinCardInfo) async throws {
         guard let sessionKey = keyCache else { throw CryptoError.missingIdentity }
         let ts = TimeUtil.nowMs
-        let targetSeq = lastSeq + 1
         let plaintext = MessageCrypto.encodeCoinCard(card)
-        let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: plaintext,
-                                                   roomId: roomId, seq: targetSeq, ts: ts)
-        do {
-            let r = try await ChatAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
+        var r: ChatAPI.SendResult?
+        for _ in 0..<3 {
+            let targetSeq = lastSeq + 1
+            let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey, plaintext: plaintext,
+                                                       roomId: roomId, seq: targetSeq, ts: ts)
+            do {
+                r = try await ChatAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
                                            seq: targetSeq, ts: ts, kind: "coin", token: token)
-            lastSeq = r.seq
-            var st = CoinCardState()
-            st.status = card.isTransfer ? "pending" : "active"
-            st.amount = card.amount
-            st.count = card.count
-            st.remainCount = card.count
-            st.note = card.note
-            st.loaded = true
-            coinStates[card.stateKey] = st
-            messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
-                                         text: card.previewText, ts: r.ts, kind: "coin",
-                                         isRead: true, coin: card))
-            updatePreview()
-        } catch let e as ApiError where e.status == 409 {
-            if let expected = e.data?["seq"] as? Int {
-                lastSeq = expected - 1
-                try await sendCoinCard(card)
-            } else {
+                break
+            } catch let e as ApiError where e.status == 409 {
+                if let expected = e.data?["seq"] as? Int {
+                    lastSeq = expected - 1
+                    continue
+                }
                 throw e
             }
         }
+        guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
+        lastSeq = r.seq
+        var st = CoinCardState()
+        st.status = card.isTransfer ? "pending" : "active"
+        st.amount = card.amount
+        st.count = card.count
+        st.remainCount = card.count
+        st.note = card.note
+        st.loaded = true
+        coinStates[card.stateKey] = st
+        messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
+                                     text: card.previewText, ts: r.ts, kind: "coin",
+                                     isRead: true, coin: card))
+        updatePreview()
     }
 
     private func refreshWsToken() {
@@ -463,24 +467,33 @@ final class ChatRoomViewModel: ObservableObject {
         defer { sending = false }
 
         let ts = TimeUtil.nowMs
-        let targetSeq = lastSeq + 1
         // 引用回复: 把被引用文本编入 body 的 q 字段(合法 JSON,接收端可解析)
         let quotedText: String? = quoteMsgId.flatMap { quoteTextMap[$0] }
         do {
-            let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey,
-                                                       plaintext: MessageCrypto.encodeMessageBody(text: trimmed, quoteText: quotedText),
-                                                       roomId: roomId, seq: targetSeq, ts: ts)
-            let r = try await ChatAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
-                                           seq: targetSeq, ts: ts, kind: "msg", token: token)
+            // 409 seq 冲突(并发发送/本地 seq 落后): 对齐服务端期望序号后重新加密再发, 最多 3 次(与 web 一致)
+            var r: ChatAPI.SendResult?
+            for _ in 0..<3 {
+                let targetSeq = lastSeq + 1
+                let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey,
+                                                           plaintext: MessageCrypto.encodeMessageBody(text: trimmed, quoteText: quotedText),
+                                                           roomId: roomId, seq: targetSeq, ts: ts)
+                do {
+                    r = try await ChatAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
+                                               seq: targetSeq, ts: ts, kind: "msg", token: token)
+                    break
+                } catch let e as ApiError where e.status == 409 {
+                    if let expected = e.data?["seq"] as? Int {
+                        lastSeq = expected - 1
+                        continue
+                    }
+                    throw e
+                }
+            }
+            guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             lastSeq = r.seq
             messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
                                          text: trimmed, ts: r.ts, kind: "msg",
                                          quoteId: quoteMsgId, quoteText: quotedText))
-        } catch let e as ApiError where e.status == 409 {
-            if let expected = e.data?["seq"] as? Int {
-                lastSeq = expected - 1
-                if lastSeq < targetSeq - 1 { await send(trimmed, quoteMsgId: quoteMsgId) }
-            }
         } catch {
             errorMessage = "发送失败:\(error.localizedDescription)"
         }
@@ -501,25 +514,6 @@ final class ChatRoomViewModel: ObservableObject {
     // MARK: - 删除单条消息(仅本地,服务器不删)
     func deleteMessage(_ msgId: String) {
         messages.removeAll { $0.id == msgId }
-    }
-
-    // MARK: - 转发消息
-    func forwardMessage(_ msg: DecryptedMsg, toRoomId targetRoomId: String, sessionKey: SymmetricKey, token: String) async throws {
-        guard !msg.text.isEmpty else { return }
-
-        let ts = TimeUtil.nowMs
-        let targetSeq = lastSeq + 1
-
-        // 转发时添加前缀标记
-        let forwardedText = "↪ 转发: \(msg.text)"
-        let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey,
-                                                   plaintext: MessageCrypto.encodeMessageBody(text: forwardedText),
-                                                   roomId: targetRoomId, seq: targetSeq, ts: ts)
-        let r = try await ChatAPI.send(targetRoomId, iv: enc.iv, cipher: enc.ct,
-                                       seq: targetSeq, ts: ts, kind: "msg", token: token)
-        lastSeq = r.seq
-        messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
-                                     text: forwardedText, ts: r.ts, kind: "msg"))
     }
 
     /// 修改群聊名称(仅创建者可调):AES-GCM 加密新名(roomId 为 AAD),更新本地缓存并刷新列表
@@ -547,7 +541,4 @@ final class ChatRoomViewModel: ObservableObject {
     
     /// 公开 nextSeq (供发送附件使用)
     var nextSeq: Int { get { lastSeq + 1 } set { lastSeq = newValue - 1 } }
-    
-    /// 公开 lastSeq (供转发使用)
-    var currentLastSeq: Int { lastSeq }
 }

@@ -57,28 +57,23 @@ attachmentsRouter.post('/', (req, res) => {
     if (size < 1) return res.status(400).json({ error: 'empty' });
     const attId = newId('a_');
     const rel = store.saveAttachmentCipher(attId, Buffer.concat(chunks));
-    const id = newId('m_');
-    db.prepare('INSERT INTO messages (id, room_id, kind, seq, sender_user_id, cipher_path, iv, aad, meta_enc, ts) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .run(
-        id, roomId, 'attachment',
-        (db.prepare('SELECT COALESCE(MAX(seq),0) AS s FROM messages WHERE room_id=?').get(roomId) as { s: number }).s + 1,
-        req.user!.id, rel, '', '', JSON.stringify({ attId, declaredMime, size }), Date.now()
-      );
+    // ⚠️ 只记附件归属到独立 attachments 表; 绝不能往 messages 表插占位行抢 seq
+    // (旧版此处 INSERT kind='attachment' 占位行, 会把 MAX(seq)+1 先占走,
+    //  导致客户端随后正常发的附件帧 seq 差 1 → 409 seq_conflict)
+    db.prepare('INSERT OR REPLACE INTO attachments (att_id, room_id, cipher_path, declared_mime, size, uploaded_by, ts) VALUES (?,?,?,?,?,?,?)')
+      .run(attId, roomId, rel, declaredMime || null, size, req.user!.id, Date.now());
     logger.info('attachment_uploaded', { attId, roomId, size, by: req.user!.id });
     res.json({ ok: true, attId, size, roomId });
   });
 });
 
-/** 下载密文附件(仅成员;强制下载,防内联执行) */
+/** 下载密文附件(仅成员;强制下载,防内联执行)。归属查独立 attachments 表 */
 attachmentsRouter.get('/:id', (req, res) => {
   const attId = String(req.params.id);
   if (!/^a_[A-Za-z0-9_-]+$/.test(attId)) return res.status(400).json({ error: 'bad_id' });
-  // ⚠️ attId 允许含 `_`(base64url 字符集),而 `_` / `%` 是 SQL LIKE 通配符 → 必须转义,
-  // 否则可用 `a______` 之类模式匹配到非目标附件行
-  const esc = attId.replace(/[\\%_]/g, (c) => '\\' + c);
   const row = db.prepare(
-    `SELECT m.cipher_path, m.room_id FROM messages m WHERE m.kind='attachment' AND m.meta_enc LIKE ? ESCAPE '\\'`
-  ).get(`%"attId":"${esc}"%`) as { cipher_path: string; room_id: string } | undefined;
+    'SELECT a.cipher_path, a.room_id FROM attachments a WHERE a.att_id=?'
+  ).get(attId) as { cipher_path: string; room_id: string } | undefined;
   if (!row) return res.status(404).json({ error: 'not_found' });
   const member = db.prepare('SELECT 1 FROM room_members WHERE room_id=? AND user_id=?').get(row.room_id, req.user!.id);
   if (!member) return res.status(403).json({ error: 'forbidden' });

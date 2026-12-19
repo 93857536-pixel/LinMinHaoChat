@@ -140,6 +140,16 @@ CREATE TABLE IF NOT EXISTS user_starred_messages (
   PRIMARY KEY (user_id, msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_starred_user ON user_starred_messages(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS attachments (
+  att_id      TEXT PRIMARY KEY,
+  room_id     TEXT NOT NULL,
+  cipher_path TEXT NOT NULL,
+  declared_mime TEXT,
+  size        INTEGER NOT NULL,
+  uploaded_by INTEGER NOT NULL,
+  ts          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_room ON attachments(room_id, ts);
 `);
 
 /** 服务器重启后校验数据目录可写(快速自检) */
@@ -296,5 +306,44 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rpack_claim_uq ON coin_redpack_claims(rp_i
     }
   }
   console.log('[db] ensured: coin_ledger / coin_codes / users.coins');
+  // 附件归属独立化(2026-12-19): 旧版上传接口会往 messages 插 kind='attachment' 占位行抢 seq,
+  // 造成 409 seq_conflict。attachments 表已由上面的主 exec 建好;这里一次性迁移:
+  //   1) 把旧占位行解析出的 {attId, room, cipher_path, mime, size} 回填进 attachments 表
+  //   2) 删掉占位行本身(iv/aad 为空的死数据, 客户端无法解密)
+  // 幂等: 占位行全删完 + 旧 attId 全部回填后, 二次启动两条语句均为 no-op。
+  const legacyAttRows = db.prepare(
+    `SELECT m.id, m.meta_enc, m.room_id, m.cipher_path, m.ts FROM messages m
+     WHERE m.kind='attachment' AND m.iv='' AND m.aad=''`
+  ).all() as { id: string; meta_enc: string | null; room_id: string; cipher_path: string; ts: number }[];
+  const attIns = db.prepare(
+    `INSERT OR IGNORE INTO attachments (att_id, room_id, cipher_path, declared_mime, size, uploaded_by, ts)
+     VALUES (?,?,?,?,?,?,?)`
+  );
+  const attDel = db.prepare(`DELETE FROM messages WHERE id=?`);
+  let migrated = 0;
+  for (const r of legacyAttRows) {
+    let attId = '';
+    let mime: string | null = null;
+    let size = 0;
+    try {
+      const m = JSON.parse(r.meta_enc || '{}');
+      attId = String(m.attId || '');
+      mime = typeof m.declaredMime === 'string' ? m.declaredMime : null;
+      size = Number(m.size || 0);
+    } catch { /* 脏 meta: attId 从 cipher_path 文件名兜底恢复 */ }
+    // cipher_path 形如 attachments/2026/12/19/a_xxx.enc, 文件名即 attId
+    if (!/^a_[A-Za-z0-9_-]+$/.test(attId)) {
+      const base = r.cipher_path.split('/').pop() || '';
+      attId = base.endsWith('.enc') ? base.slice(0, -4) : base;
+      if (!/^a_[A-Za-z0-9_-]+$/.test(attId)) attId = '';
+    }
+    // 旧占位行没存上传者, 退回房间创建者兜底
+    const by = (db.prepare('SELECT created_by FROM rooms WHERE id=?').get(r.room_id) as { created_by: number | null } | undefined)?.created_by ?? 0;
+    if (attId) attIns.run(attId, r.room_id, r.cipher_path, mime, size, by, r.ts);
+    attDel.run(r.id);
+    migrated++;
+  }
+  if (migrated > 0) console.log(`[db] migrated: ${migrated} legacy attachment placeholders → attachments table`);
+  else console.log('[db] ensured: attachments(legacy backfill)');
 }
 migrate();

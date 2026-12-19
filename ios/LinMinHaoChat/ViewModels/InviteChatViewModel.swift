@@ -301,21 +301,30 @@ final class InviteChatViewModel: ObservableObject {
         sending = true
         defer { sending = false }
         let ts = TimeUtil.nowMs
-        let targetSeq = lastSeq + 1
         do {
-            let enc = try MessageCrypto.encryptMessage(sessionKey: key,
-                                                       plaintext: MessageCrypto.encodeMessageBody(text: trimmed),
-                                                       roomId: roomId, seq: targetSeq, ts: ts)
-            let r: TempAPI.SendResult = try await TempAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
-                                                               anonId: anon, seq: targetSeq, ts: ts)
+            // 409 seq 冲突: 以服务器期望 seq 对齐后重新加密再发, 最多 3 次(与 web 一致)
+            var r: TempAPI.SendResult?
+            for _ in 0..<3 {
+                let targetSeq = lastSeq + 1
+                let enc = try MessageCrypto.encryptMessage(sessionKey: key,
+                                                           plaintext: MessageCrypto.encodeMessageBody(text: trimmed),
+                                                           roomId: roomId, seq: targetSeq, ts: ts)
+                do {
+                    r = try await TempAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
+                                               anonId: anon, seq: targetSeq, ts: ts)
+                    break
+                } catch let e as ApiError where e.status == 409 {
+                    if let expected = e.data?["seq"] as? Int {
+                        lastSeq = expected - 1
+                        continue
+                    }
+                    throw e
+                }
+            }
+            guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             lastSeq = r.seq
             messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
                                          text: trimmed, ts: r.ts, kind: "msg"))
-        } catch let e as ApiError where e.status == 409 {
-            if let expected = e.data?["seq"] as? Int {
-                lastSeq = expected - 1
-                if lastSeq < targetSeq - 1 { await send(text) }
-            }
         } catch {
             errorMessage = "发送失败:\(error.localizedDescription)"
         }
