@@ -288,8 +288,8 @@ struct CoinsView: View {
                 .pickerStyle(.menu)
             }
             TextField("金额(林币)", text: $tAmount)
-                .keyboardType(.numberPad)
-            TextField("备注(可选)", text: $tNote)
+                .keyboardType(.numberPad).lmhFieldBox()
+            TextField("备注(可选)", text: $tNote).lmhFieldBox()
             Text("转账为挂起式:对方在林币页/聊天卡片点「领取」后才到账,24 小时未领自动退回。")
                 .font(.caption2).foregroundStyle(.secondary)
             HStack {
@@ -321,11 +321,11 @@ struct CoinsView: View {
                 .pickerStyle(.menu)
             }
             HStack(spacing: 8) {
-                TextField("总金额(林币)", text: $rpAmount).keyboardType(.numberPad)
-                TextField("份数", text: $rpCount).keyboardType(.numberPad)
+                TextField("总金额(林币)", text: $rpAmount).keyboardType(.numberPad).lmhFieldBox()
+                TextField("份数", text: $rpCount).keyboardType(.numberPad).lmhFieldBox()
             }
             Toggle("随机金额(拼手气)", isOn: $rpRandom)
-            TextField("留言(可选,如 恭喜发财)", text: $rpNote)
+            TextField("留言(可选,如 恭喜发财)", text: $rpNote).lmhFieldBox()
             Text("群红包 72 小时未抢完自动退回;每人限抢一份,发主不参与。")
                 .font(.caption2).foregroundStyle(.secondary)
             HStack {
@@ -347,7 +347,7 @@ struct CoinsView: View {
             Text("输入管理员发放的充值码(付款对账到账后发放)")
                 .font(.caption).foregroundStyle(.secondary)
             TextField("充值码", text: $rCode)
-                .autocorrectionDisabled()
+                .autocorrectionDisabled().lmhFieldBox()
             HStack {
                 Button {
                     Task { await doRedeem(token) }
@@ -373,7 +373,7 @@ struct CoinsView: View {
             }
             .pickerStyle(.segmented)
             TextField("充值金额(林币)", text: $cAmount)
-                .keyboardType(.numberPad)
+                .keyboardType(.numberPad).lmhFieldBox()
             Button {
                 Task { await doCharge(token) }
             } label: {

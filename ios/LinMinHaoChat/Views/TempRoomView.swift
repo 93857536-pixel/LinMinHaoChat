@@ -29,7 +29,7 @@ struct TempRoomView: View {
 
             Section("加入聊天") {
                 TextField("粘贴分享链接", text: $pasteURL, axis: .vertical)
-                    .lineLimit(2...4)
+                    .lineLimit(2...4).lmhFieldBox()
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 

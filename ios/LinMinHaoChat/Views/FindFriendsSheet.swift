@@ -31,8 +31,9 @@ struct FindFriendsSheet: View {
                     }
                 }
                 .padding(10)
-                .background(Color(.secondarySystemGroupedBackground))
+                .background(Color(.tertiarySystemFill))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(.separator).opacity(0.7), lineWidth: 0.6))
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
 

@@ -631,10 +631,10 @@ struct ChatView: View {
         NavigationView {
             Form {
                 Section("红包金额") {
-                    TextField("总金额(林币)", text: $rpAmount).keyboardType(.numberPad)
-                    TextField("份数(每份至少 1 币)", text: $rpCount).keyboardType(.numberPad)
+                    TextField("总金额(林币)", text: $rpAmount).keyboardType(.numberPad).lmhFieldBox()
+                    TextField("份数(每份至少 1 币)", text: $rpCount).keyboardType(.numberPad).lmhFieldBox()
                     Toggle("随机金额(拼手气)", isOn: $rpRandom)
-                    TextField("留言(可选)", text: $rpNote)
+                    TextField("留言(可选)", text: $rpNote).lmhFieldBox()
                 }
                 Section {
                     Text("发出后群里出现红包卡片;72 小时未抢完自动退回。每人限抢一份,发主不参与。")
@@ -664,8 +664,8 @@ struct ChatView: View {
         NavigationView {
             Form {
                 Section("转账") {
-                    TextField("金额(林币)", text: $tfAmount).keyboardType(.numberPad)
-                    TextField("备注(可选)", text: $tfNote)
+                    TextField("金额(林币)", text: $tfAmount).keyboardType(.numberPad).lmhFieldBox()
+                    TextField("备注(可选)", text: $tfNote).lmhFieldBox()
                 }
                 Section {
                     Text("转账为挂起式:对方在聊天卡片或林币页点「领取」后才到账,24 小时未领自动退回。")

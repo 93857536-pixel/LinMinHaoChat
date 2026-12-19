@@ -70,10 +70,10 @@ struct RealNameView: View {
                     } else {
                         Section {
                             TextField("真实姓名", text: $name)
-                                .textContentType(.name)
+                                .textContentType(.name).lmhFieldBox()
                                 .autocorrectionDisabled()
                             TextField("身份证号(18 位)", text: $idcard)
-                                .keyboardType(.asciiCapable)
+                                .keyboardType(.asciiCapable).lmhFieldBox()
                                 .textInputAutocapitalization(.characters)
                                 .autocorrectionDisabled()
                                 .onChange(of: idcard) { _, v in

@@ -625,7 +625,7 @@ struct NicknameEditSheet: View {
             List {
                 Section {
                     TextField("输入新的账号名称", text: $text)
-                        .focused($focused)
+                        .focused($focused).lmhFieldBox()
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onChange(of: text) { _, v in
@@ -723,14 +723,14 @@ struct CredentialBindSheet: View {
             Form {
                 Section {
                     TextField(isEmail ? "输入邮箱地址" : "输入手机号", text: $target)
-                        .keyboardType(isEmail ? .emailAddress : .phonePad)
+                        .keyboardType(isEmail ? .emailAddress : .phonePad).lmhFieldBox()
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     // 验证码输入与发送按钮:手机/邮箱绑定都需要(服务端统一校验 6 位码)
                     // 行样式跟随 Form 默认(与「输入邮箱/手机号」行一致),
                     // 早期曾给这两行单独加 clear 背景+窄框导致视觉割裂(2026-11-14 用户指出)
                     TextField("验证码", text: $code)
-                        .keyboardType(.numberPad)
+                        .keyboardType(.numberPad).lmhFieldBox()
                     HStack {
                         Button(action: { Task { await sendCode() } }) {
                             Text(countdown > 0 ? "\(countdown)s后重试" : "发送验证码")
@@ -831,7 +831,7 @@ struct KeyExportView: View {
             List {
                 Section("设置口令") {
                     SecureField("输入导出口令(用于加密身份包)", text: $pin)
-                        .textContentType(.password)
+                        .textContentType(.password).lmhFieldBox()
                         .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
                     Text("口令仅在本地使用,不会上传服务器。忘记口令将导致此身份包永久无法导入。").font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
@@ -915,7 +915,7 @@ struct KeyImportView: View {
             List {
                 Section("粘贴身份包") {
                     TextField("粘贴导出的 JSON 文本", text: $pasteBoardText)
-                        .textContentType(.password)
+                        .textContentType(.password).lmhFieldBox()
                         .autocorrectionDisabled()
                         .lineLimit(3...6)
                         .textFieldStyle(.roundedBorder)
@@ -926,7 +926,7 @@ struct KeyImportView: View {
                 }
                 Section("输入口令") {
                     SecureField("输入导出时的口令", text: $pin)
-                        .textContentType(.password)
+                        .textContentType(.password).lmhFieldBox()
                         .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
                 }

@@ -243,7 +243,7 @@ struct AddMemberSheet: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
                     TextField("搜索好友昵称", text: $searchQuery)
-                        .autocorrectionDisabled()
+                        .autocorrectionDisabled().lmhFieldBox()
                     if isLoading {
                         ProgressView().controlSize(.small)
                     } else if !searchQuery.isEmpty {
@@ -319,7 +319,7 @@ struct GroupNameEditSheet: View {
             Form {
                 Section("群名称") {
                     TextField("请输入群名称", text: $name)
-                        .autocorrectionDisabled()
+                        .autocorrectionDisabled().lmhFieldBox()
                 }
             }
             .navigationTitle("修改群名称")
