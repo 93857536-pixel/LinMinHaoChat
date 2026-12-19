@@ -399,12 +399,17 @@ struct CoinsView: View {
     /// 银行卡收款信息(2026-12-19): 中国工商银行借记卡, 转账后管理员对账入账
     private static let bankName = "中国工商银行"
     private static let bankCardNo = "6212251408004626046"
+    private static let bankCardHolder = "林琝淏"
 
     @ViewBuilder
     private func rechargeBankCard() -> some View {
         let hint = "银行卡转账后 · 把订单号发给管理员对账"
         VStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 6) {
+                Text("收款人")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(Self.bankCardHolder)
+                    .font(.callout.weight(.semibold))
                 Text("收款银行")
                     .font(.caption).foregroundStyle(.secondary)
                 Text(Self.bankName)
