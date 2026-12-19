@@ -245,6 +245,13 @@ struct ChatsTab: View {
         if appState.pendingRoomId == roomId { appState.pendingRoomId = nil }
     }
 
+    /// 私聊对方 uid(用于列表显示对方头像);群聊返回 nil
+    private func peerId(for room: RoomMeta) -> Int? {
+        guard room.type == "dm" else { return nil }
+        let me = appState.userId ?? 0
+        return room.memberIds.first { $0 != me }
+    }
+
     /// 单行:头像 + 名称/时间 + 预览/未读;左滑操作 + 长按菜单
     private func row(_ room: RoomMeta) -> some View {
         let label = vm.label(for: room)
@@ -254,7 +261,14 @@ struct ChatsTab: View {
 
         return NavigationLink(value: room.id) {
             HStack(spacing: 12) {
-                ChatAvatar(label: label, isGroup: room.type == "group")
+                // 私聊:显示对方的真实头像(UserAvatar 自带「无头像→首字」兜底);
+                // 群聊:保持「群」字头像。原来一律用 ChatAvatar(首字), 用户会看到
+                // 「我错了鱼」的首字「我」误以为显示成自己。
+                if let pid = peerId(for: room) {
+                    UserAvatar(userId: pid, label: label, size: 44)
+                } else {
+                    ChatAvatar(label: label, isGroup: room.type == "group")
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(label)

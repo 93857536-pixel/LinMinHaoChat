@@ -13,7 +13,14 @@ final class AvatarStore: ObservableObject {
 
     private let cache = NSCache<NSString, UIImage>()
     private var noAvatar: Set<Int> = []
-    private var inflight: [Int: Task<UIImage?, Never>] = [:]
+    private var inflight: [Int: Task<AvatarFetch, Never>] = [:]
+
+    /// 单次拉取结果:图 / 确认无头像(404) / 瞬时失败(网络/401等, 不可负缓存)
+    private enum AvatarFetch {
+        case image(UIImage)
+        case notFound
+        case failed
+    }
 
     /// 我的头像版本号(上传成功后更新;界面据此刷新)
     @Published private(set) var myAvatarUpdatedAt: Int64?
@@ -34,26 +41,43 @@ final class AvatarStore: ObservableObject {
         if noAvatar.contains(userId) { return nil }                 // 2. 负缓存优先于正缓存(删了就永不回显旧图)
         if let img = cache.object(forKey: key(userId)) { return img } // 3. 正缓存
         guard userId > 0, AppState.shared.authToken != nil else { return nil }
-        if let running = inflight[userId] { return await running.value }
+        if let running = inflight[userId] {
+            switch await running.value {
+            case .image(let img): return img
+            default: return nil
+            }
+        }
         guard let token = AppState.shared.authToken else { return nil }
 
-        let task = Task<UIImage?, Never> {
+        let task = Task<AvatarFetch, Never> {
             do {
                 let data = try await AvatarAPI.download(userId: userId, token: token)
                 // 下载期间若已删除/标记无头像 → 丢弃这张旧图,绝不回写脏缓存
-                if noAvatar.contains(userId) { return nil }
-                return UIImage(data: data)
+                if noAvatar.contains(userId) { return .notFound }
+                guard let img = UIImage(data: data) else { return .failed }
+                return .image(img)
+            } catch let e as ApiError {
+                // ⚠️ 只有 404 才是「服务端确认没有头像/不可见」;401/5xx/超时不能负缓存,
+                // 否则一次瞬时抖动会让这个人的头像整场会话都退回首字(用户看到「头像变成字」)。
+                return e.status == 404 ? .notFound : .failed
             } catch {
-                return nil
+                return .failed
             }
         }
         inflight[userId] = task
-        let img = await task.value
+        let result = await task.value
         inflight[userId] = nil
-        // 仅在"仍无否定事实"时写正缓存,防止把删除前的旧图脏写回去
-        if let img, !noAvatar.contains(userId) { cache.setObject(img, forKey: key(userId)) }
-        else { noAvatar.insert(userId) }
-        return img
+        switch result {
+        case .image(let img):
+            if noAvatar.contains(userId) { return nil }
+            cache.setObject(img, forKey: key(userId))
+            return img
+        case .notFound:
+            noAvatar.insert(userId)
+            return nil
+        case .failed:
+            return nil   // 不写负缓存,下次进入/刷新会重新尝试
+        }
     }
 
     /// 上传/更换我的头像(自动压方图 + 去 EXIF)。返回服务端头像版本号。
