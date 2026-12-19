@@ -313,6 +313,11 @@ struct ChatView: View {
                 ToolbarItem(placement: .primaryAction) { Button { showMemberManage = true } label: { Image(systemName: "person.2") } }
                 ToolbarItem(placement: .primaryAction) { Button { showSearch.toggle() } label: { Image(systemName: "magnifyingglass").foregroundColor(showSearch ? Color.accentColor : Color.secondary) } }
             } else {
+                // 私聊/非群聊: 顶部标题显示对方昵称(而不是固定的「加密聊天」)
+                ToolbarItem(placement: .principal) {
+                    Text(roomLabel.isEmpty ? "私聊" : roomLabel)
+                        .font(.headline).lineLimit(1)
+                }
                 ToolbarItem(placement: .primaryAction) { Button { showSearch.toggle()} label: { Image(systemName: "magnifyingglass").foregroundColor(showSearch ? Color.accentColor : Color.secondary) } }
             }
         }
@@ -337,6 +342,16 @@ struct ChatView: View {
                     roomLabel = "私聊"
                 } else {
                     roomLabel = "群聊"
+                }
+                // 私聊标题: 本地没缓存/还是占位「私聊」时, 从房间成员列表取对方昵称并写回本地缓存
+                if roomType == "dm", roomLabel.isEmpty || roomLabel == "私聊", let pid = peerUserId,
+                   let mr = try? await ChatAPI.getMembers(session.roomId, token: session.token),
+                   let peer = mr.members.first(where: { $0.userId == pid }) {
+                    let name = peer.displayName
+                    if !name.isEmpty {
+                        roomLabel = name
+                        UserDefaults.standard.set(name, forKey: "lmh.room.label.\(session.roomId)")
+                    }
                 }
                 // 清除本房间通知角标
                 NotificationManager.shared.clearBadge()
