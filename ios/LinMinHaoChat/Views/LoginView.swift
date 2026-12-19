@@ -347,7 +347,13 @@ struct LoginView: View {
                 dismiss()
             }
         } catch {
-            if let e = error as? ApiError, e.status == 429 {
+            if let e = error as? ApiError, e.status == 409,
+               (e.data?["error"] as? String) == "device_has_account" {
+                // 服务端拦截重复建号: 本机身份公钥已属于另一个账号
+                let h = (e.data?["handle"] as? String) ?? ""
+                let kind = isEmail ? "邮箱" : "手机号"
+                errorMessage = "本机已有账号「\(h)」：请先用它登录，再到「我的 → 账号与安全」里绑定这个\(kind)"
+            } else if let e = error as? ApiError, e.status == 429 {
                 errorMessage = "请求过于频繁,请稍后再试"
             } else {
                 errorMessage = "\(register ? "注册" : "登录")失败:\(error.localizedDescription)"
@@ -415,7 +421,12 @@ struct LoginView: View {
                     dismiss()
                 }
             } catch {
-                if let e = error as? ApiError, e.status == 429 {
+                if let e = error as? ApiError, e.status == 409,
+                   (e.data?["error"] as? String) == "device_has_account" {
+                    // 服务端拦截重复建号: 本机身份公钥已属于另一个账号
+                    let h = (e.data?["handle"] as? String) ?? ""
+                    errorMessage = "本机已有账号「\(h)」：请先用它登录，再到「我的 → 账号与安全」里绑定手机号"
+                } else if let e = error as? ApiError, e.status == 429 {
                     errorMessage = "请求过于频繁,请稍后再试"
                 } else {
                     errorMessage = "登录失败:\(error.localizedDescription)"

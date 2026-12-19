@@ -72,6 +72,17 @@ authRouter.post('/register', async (req, res) => {
 
   const now = Date.now();
   if (!user) {
+    // 防止同一设备重复建号: 本机身份公钥若已挂在某个账号上(同一台设备之前用手机号/邮箱/一键登录注册过),
+    // 不再静默新建第二个账号 —— 让用户先用原账号登录, 再到「我的 → 账号与安全」绑定本凭据。
+    if (pub) {
+      const other = db.prepare(
+        'SELECT u.id, u.handle FROM user_keys k JOIN users u ON u.id=k.user_id WHERE k.ed25519_pub=? ORDER BY u.last_login_at DESC, u.id DESC LIMIT 1'
+      ).get(pub.ed25519Pub) as { id: number; handle: string } | undefined;
+      if (other) {
+        logger.warn('register_blocked_dup_identity', { other: other.id, handle: other.handle, deviceId: pub.deviceId, type });
+        return res.status(409).json({ error: 'device_has_account', handle: other.handle });
+      }
+    }
     // 规范账号 ID:注册时间 + 字母序号(如 202210216pm.A),唯一、不可改
     const handleAuto = generateHandle(now);
     // 昵称:用户填了就用(可改),否则与账号 ID 相同
