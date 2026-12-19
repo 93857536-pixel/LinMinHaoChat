@@ -333,7 +333,7 @@ struct LoginView: View {
                                             ecdhPub: identity.ecdhPub)
             }
             // 上报本设备公钥,其他设备才能把会话密钥包装给我们
-            try await KeysAPI.register(token: r.token)
+            try? await KeysAPI.register(token: r.token) // 后台登记,失败不阻塞登录(启动时自检会补传)
             appState.saveAuth(token: r.token, sessionId: r.sessionId,
                               userId: r.user.id, handle: r.user.handle, nickname: r.user.nickname,
                               phoneMasked: r.user.phoneMasked, emailMasked: r.user.emailMasked)
@@ -412,7 +412,7 @@ struct LoginView: View {
                                                      deviceId: identity.deviceId,
                                                      ed25519Pub: identity.ed25519Pub,
                                                      ecdhPub: identity.ecdhPub)
-                try await KeysAPI.register(token: r.token)
+                try? await KeysAPI.register(token: r.token) // 后台登记,失败不阻塞登录(启动时自检会补传)
                 appState.saveAuth(token: r.token, sessionId: r.sessionId,
                                   userId: r.user.id, handle: r.user.handle, nickname: r.user.nickname,
                                   phoneMasked: r.user.phoneMasked, emailMasked: r.user.emailMasked)

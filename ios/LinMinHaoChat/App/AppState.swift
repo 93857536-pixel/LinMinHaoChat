@@ -204,11 +204,9 @@ final class AppState: ObservableObject {
                 if let t = authToken, Self.jwtSecondsLeft(t) < 120 {
                     _ = await AuthSession.silentRefresh()
                 }
-                // 系统自动上传公钥:启动即幂等补传一次(keys/register),
-                // 覆盖"JWT 仍有效、静默续签不触发"时老设备公钥缺失的场景
-                if let t = authToken {
-                    try? await KeysAPI.register(token: t)
-                }
+                // 系统后台密钥自检(无 UI、无用户操作): 核对服务端登记的本机公钥与本地 Keychain 身份,
+                // 缺失/不一致则静默补传 —— 用户不再需要手动「密钥管理」导入导出
+                await verifyOwnKeysInBackground()
                 await refreshProfile()
             }
         }
@@ -247,6 +245,20 @@ final class AppState: ObservableObject {
         }
 
         Task { await refreshProfile() }
+    }
+
+    /// 后台密钥自检(静默,无用户操作 / 无界面): 比对服务端登记的本机公钥与本地 Keychain 身份,
+    /// 缺失或不一致则静默补传(keys/register 幂等)。替代原「我的→密钥管理」的手动导入导出。
+    func verifyOwnKeysInBackground() async {
+        guard let token = authToken, let uid = userId, !isDemoMode else { return }
+        guard let local = try? IdentityStore.ensure() else { return }
+        if let r = try? await KeysAPI.getUserKeys(uid, token: token),
+           let mine = r.devices.first(where: { $0.device_id == local.deviceId }),
+           mine.ed25519_pub == local.ed25519Pub,
+           mine.ecdh_pub == local.ecdhPub {
+            return // 服务端与本地一致,无需动作
+        }
+        try? await KeysAPI.register(token: token)
     }
 
     /// 重新从 Keychain 载入身份(导入身份包后刷新内存缓存)

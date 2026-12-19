@@ -22,11 +22,6 @@ struct MeTab: View {
     @State private var avatarBusy = false
     @State private var avatarError: String?
     @State private var showAvatarActions = false
-    // 密钥包导出/导入
-    @State private var showKeyExport = false
-    @State private var showKeyImport = false
-    @State private var keyPin = ""
-    @State private var keyResult: String? = nil
 
     enum UploadStatus: Equatable {
         case idle, uploading, success, failed(String)
@@ -64,34 +59,6 @@ struct MeTab: View {
                 Text("未认证")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    /// 密钥管理视图（已登录时返回 Section，否则 EmptyView）
-    private var keyManagementContent: some View {
-        Group {
-            if appState.isLoggedIn {
-                Section(content: {
-                    Button { showKeyExport = true } label: {
-                        HStack {
-                            Image(systemName: "key.fill").foregroundStyle(.orange)
-                            Text("导出加密身份包")
-                            Spacer()
-                        }
-                    }
-                    Button { showKeyImport = true } label: {
-                        HStack {
-                            Image(systemName: "key.fill").foregroundStyle(.green)
-                            Text("导入加密身份包")
-                            Spacer()
-                        }
-                    }
-                }, header: {
-                    Text("密钥管理")
-                }, footer: {
-                    Text("导出可携带到你的其他设备上使用同一身份；导入会覆盖本机现有身份，慎用。两者均经过口令加密保护，仅存储于本地 Keychain，服务器不保存明文私钥。")
-                })
             }
         }
     }
@@ -259,9 +226,6 @@ struct MeTab: View {
                     LabeledContent("后台隐私", value: "强制模糊")
                 }
 
-                // 密钥包导出/导入 (迁移设备用)
-                keyManagementContent
-
                 // 网络通道(双通道直连: 国内 IP 直连 vs 国际 CF)
                 Section {
                     Picker("连接通道", selection: Binding(
@@ -399,12 +363,6 @@ struct MeTab: View {
             .sheet(isPresented: $showRealName) {
                 RealNameView()
                     .environmentObject(appState)
-            }
-            .sheet(isPresented: $showKeyExport) {
-                KeyExportView(token: appState.authToken ?? "")
-            }
-            .sheet(isPresented: $showKeyImport) {
-                KeyImportView()
             }
             .onChange(of: avatarItem) { _, item in
                 Task { await pickAvatar(item) }
@@ -816,174 +774,6 @@ struct CredentialBindSheet: View {
             } else {
                 errorMessage = "绑定失败：\(error.localizedDescription)"
             }
-        }
-    }
-}
-
-// MARK: - 密钥包导出
-
-struct KeyExportView: View {
-    @Environment(\.dismiss) private var dismiss
-    let token: String
-    @State private var pin = ""
-    @State private var result: String? = nil
-    @State private var errorMessage: String?
-    @State private var busy = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("设置口令") {
-                    SecureField("输入导出口令(用于加密身份包)", text: $pin)
-                        .textContentType(.password).lmhFieldBox()
-                        .autocorrectionDisabled()
-                        .textFieldStyle(.roundedBorder)
-                    Text("口令仅在本地使用,不会上传服务器。忘记口令将导致此身份包永久无法导入。").font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
-                }
-                if let err = errorMessage {
-                    Section {
-                        Text(err).font(.footnote).foregroundStyle(.red)
-                    }
-                }
-                Section("状态") {
-                    if busy {
-                        HStack { ProgressView(); Text("正在导出…") }
-                    } else if let r = result {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("导出成功! 复制下方内容保存,或点击「保存到文件」分享给设备。").font(.subheadline)
-                                .foregroundStyle(.green)
-                            Text(r.prefix(60) + (r.count > 60 ? "…" : ""))
-                                .font(.system(.caption, design: .monospaced))
-                                .padding(8)
-                                .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 6))
-                                .textSelection(.enabled)
-                        }
-                    } else {
-                        Text("尚未导出").font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .navigationTitle("导出身份包")
-            .navigationBarTitleDisplayMode(.inline)
-            .lmhKeyboardCloseBar()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if busy {
-                        ProgressView()
-                    } else {
-                        Button("导出") { Task { await doExport() } }
-                            .disabled(pin.isEmpty || busy)
-                    }
-                }
-            }
-        }
-    }
-
-    private func doExport() async {
-        busy = true
-        errorMessage = nil
-        defer { busy = false }
-        do {
-            guard let identity = IdentityStore.load() else {
-                errorMessage = "本机无身份数据"; return
-            }
-            let pkg = try IdentityCrypto.exportEncryptedPackage(identity: identity, pin: pin)
-            result = pkg
-            // 尝试保存到服务器(供其他设备拉取)
-            if !token.isEmpty {
-                do {
-                    try await KeysAPI.saveExportPackage(pkg: pkg, deviceId: identity.deviceId, token: token)
-                } catch {
-                    // 静默失败:服务器端同步不是关键路径,不影响本地已保存的身份包
-                }
-            }
-        } catch {
-            errorMessage = "导出失败: \(error.localizedDescription)"
-        }
-    }
-}
-
-// MARK: - 密钥包导入
-
-struct KeyImportView: View {
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var appState = AppState.shared
-    @State private var pasteBoardText = ""
-    @State private var pin = ""
-    @State private var errorMessage: String?
-    @State private var success = false
-    @State private var busy = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("粘贴身份包") {
-                    TextField("粘贴导出的 JSON 文本", text: $pasteBoardText)
-                        .textContentType(.password).lmhFieldBox()
-                        .autocorrectionDisabled()
-                        .lineLimit(3...6)
-                        .textFieldStyle(.roundedBorder)
-                    Button("从剪贴板粘贴") {
-                        pasteBoardText = UIPasteboard.general.string ?? ""
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                Section("输入口令") {
-                    SecureField("输入导出时的口令", text: $pin)
-                        .textContentType(.password).lmhFieldBox()
-                        .autocorrectionDisabled()
-                        .textFieldStyle(.roundedBorder)
-                }
-                if let err = errorMessage {
-                    Section {
-                        Text(err).font(.footnote).foregroundStyle(.red)
-                    }
-                }
-                if success {
-                    Section {
-                        Text("导入成功，身份已切换到本机 Keychain。建议重新进入会话以使用新身份收发消息。").font(.subheadline).foregroundStyle(.green)
-                    }
-                }
-                if !appState.isLoggedIn {
-                    Section("提示") {
-                        Text("请先登录后再导入身份包,以保证服务端关联正确。").font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .navigationTitle("导入身份包")
-            .navigationBarTitleDisplayMode(.inline)
-            .lmhKeyboardCloseBar()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if busy { ProgressView() }
-                    else {
-                        Button("导入") { Task { await doImport() } }
-                            .disabled(pasteBoardText.isEmpty || pin.isEmpty || busy)
-                    }
-                }
-            }
-        }
-    }
-
-    private func doImport() async {
-        busy = true
-        errorMessage = nil
-        defer { busy = false }
-        do {
-            let identity = try IdentityCrypto.importEncryptedPackage(pasteBoardText, pin: pin)
-            try IdentityStore.save(identity)
-            appState.reloadIdentity()
-            success = true
-            // 同时把新身份同步到服务器(用当前 token)
-            if let token = appState.authToken {
-                let pkg = try IdentityCrypto.exportEncryptedPackage(identity: identity, pin: pin)
-                try await KeysAPI.saveExportPackage(pkg: pkg, deviceId: identity.deviceId, token: token)
-            }
-            errorMessage = nil
-        } catch {
-            errorMessage = "导入失败: \(error.localizedDescription)"
         }
     }
 }
