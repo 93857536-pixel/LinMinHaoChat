@@ -146,9 +146,15 @@ adminRouter.post('/temp-rooms/:id/ban', (req, res) => {
 adminRouter.delete('/temp-rooms/:id', (req, res) => {
   const id = String(req.params.id);
   const paths = db.prepare('SELECT cipher_path FROM messages WHERE room_id=?').all(id) as { cipher_path: string }[];
+  const attPaths = db.prepare('SELECT cipher_path FROM attachments WHERE room_id=?').all(id) as { cipher_path: string }[];
   const tx = db.transaction(() => {
     for (const p of paths) store.deleteCipher(p.cipher_path);
+    for (const p of attPaths) store.deleteCipher(p.cipher_path);
     db.prepare('DELETE FROM messages WHERE room_id=?').run(id);
+    db.prepare('DELETE FROM attachments WHERE room_id=?').run(id);
+    db.prepare('DELETE FROM user_starred_messages WHERE room_id=?').run(id);
+    // invite_rooms.room_id 有外键指向 temp_rooms(id), 不先删会 FOREIGN KEY constraint failed
+    db.prepare('DELETE FROM invite_rooms WHERE room_id=?').run(id);
     db.prepare('DELETE FROM temp_rooms WHERE id=?').run(id);
   });
   tx();
