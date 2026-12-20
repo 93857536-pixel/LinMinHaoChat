@@ -349,6 +349,12 @@ final class AppState: ObservableObject {
     }
 
     func logout() {
+        // 先撤销服务端 session(旧实现 AuthAPI.logout 全仓无调用 → 服务器 session 仍有效 30 天)
+        let oldToken = authToken
+        let oldSession = sessionId
+        if let t = oldToken, let s = oldSession {
+            Task { _ = try? await AuthAPI.logout(sessionId: s, token: t) }
+        }
         authToken = nil
         sessionId = nil
         userId = nil
@@ -370,6 +376,16 @@ final class AppState: ObservableObject {
          ProfileKeys.avatarUpdatedAt, ProfileKeys.phoneMasked, ProfileKeys.emailMasked,
          ProfileKeys.rnStatus, ProfileKeys.rnVerified, ProfileKeys.rnNameMasked, ProfileKeys.rnVerifiedAt]
             .forEach { d.removeObject(forKey: $0) }
+        // 清本地明文残留: 换账号后不应读到上一个人的聊天预览/房间标签/邀请码密钥/匿名身份
+        ChatPreviewStore.shared.clearAll()
+        for k in d.dictionaryRepresentation().keys {
+            if k.hasPrefix("lmh.room.label.") || k.hasPrefix("lmh.invite.code.")
+                || k.hasPrefix("lmh.invite.key.") || k.hasPrefix("lmh.invite.keyid.")
+                || k.hasPrefix("anon:") || k == "lmh.chat.pinned.v1" || k == "lmh.room.muted.v1" {
+                d.removeObject(forKey: k)
+            }
+        }
+        unreadRoomCount = 0
     }
 
     var isLoggedIn: Bool { authToken != nil }

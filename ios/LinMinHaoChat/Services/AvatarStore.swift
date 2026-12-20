@@ -38,12 +38,19 @@ final class AvatarStore: ObservableObject {
     /// 后续取图命中脏缓存顶掉"已删除"的事实,头像就变不回默认了。
     func image(userId: Int, hasAvatar: Bool? = nil) async -> UIImage? {
         if hasAvatar == false { return nil }                        // 1. 调用方明确"无头像" → 兜底
+        // 服务端权威事实(hasAvatar == true)优先于负缓存: 否则「A 打开时 B 没头像→写入 noAvatar,
+        // 之后 B 上传头像」时 A 永远看不到(旧实现 noAvatar 判定在 hasAvatar==true 之前, invalidate 全仓无调用)。
+        if hasAvatar == true { noAvatar.remove(userId) }
         if noAvatar.contains(userId) { return nil }                 // 2. 负缓存优先于正缓存(删了就永不回显旧图)
         if let img = cache.object(forKey: key(userId)) { return img } // 3. 正缓存
         guard userId > 0, AppState.shared.authToken != nil else { return nil }
         if let running = inflight[userId] {
             switch await running.value {
             case .image(let img): return img
+            case .notFound:
+                // 等待分支漏记负缓存(旧实现只 return nil): 之后每次都会重新发起下载
+                noAvatar.insert(userId)
+                return nil
             default: return nil
             }
         }

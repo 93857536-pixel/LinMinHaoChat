@@ -46,4 +46,11 @@ final class ChatPreviewStore: ObservableObject {
         cache.removeValue(forKey: roomId)
         persist()
     }
+
+    /// 全部清空(退出登录时调用: 预览是解密后的明文, 换账号不应残留)
+    func clearAll() {
+        cache.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.key)
+        objectWillChange.send()
+    }
 }

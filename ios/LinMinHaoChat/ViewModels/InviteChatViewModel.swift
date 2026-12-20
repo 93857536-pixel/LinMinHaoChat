@@ -56,16 +56,27 @@ final class InviteChatViewModel: ObservableObject {
         ws.onAuthExpired = { [weak self] in
             Task { @MainActor in self?.refreshWsToken() }
         }
-        // 断点续进:已有持久化 token 则自动重 join
+        // 断点续进:已有持久化密钥则自动重 join。
+        // ⚠️ 旧实现 key 存在 "lmh.invite.key.<roomId>" 下, 但 start() 时 roomId 还是 nil →
+        //    persistedKey 恒为 nil → 整段是死代码。改为按 inviteId 存一份(见 join/joinAsAccount)。
         let persistedCode = UserDefaults.standard.string(forKey: "lmh.invite.code.\(inviteId)")
-        let persistedKey = UserDefaults.standard.string(forKey: "lmh.invite.key.\(roomId ?? "")")
-        if let persistedCode, !persistedCode.isEmpty, let key = persistedKey.flatMap({ SessionKeyUtil.fromB64url($0) }), roomId != nil {
-            await join(code: persistedCode, autoJoin: true)
+        let persistedKeyRaw = UserDefaults.standard.string(forKey: "lmh.invite.keyid.\(inviteId)")
+        if let raw = persistedKeyRaw, let key = SessionKeyUtil.fromB64url(raw) {
+            if accountMode, accountToken != nil {
+                await joinAsAccount(key: key)
+            } else if let code = persistedCode, !code.isEmpty {
+                await join(code: code, autoJoin: true)
+            } else {
+                await verify()
+            }
         } else {
             await verify()
-            // 账号模式深链且已有 JWT → 直接提交
-            if accountMode && accountToken != nil {
-                await joinAsAccount(key: sessionKey!)
+            // 账号模式深链且已有 JWT → 直接提交。
+            // 必须 guard sessionKey:链接缺 #k=(或复制截断)时 sessionKey 为 nil,
+            // verify() 已把 status 置为 .error("缺少会话密钥…"),这里再 joinAsAccount(key:) 走
+            // sessionKey! 强解包会直接 SIGABRT。缺密钥时停在错误页即可。
+            if accountMode, accountToken != nil, let key = sessionKey {
+                await joinAsAccount(key: key)
             }
         }
     }
@@ -128,6 +139,8 @@ final class InviteChatViewModel: ObservableObject {
             // 持久化密钥(刷新后保留聊天记录)
             let b64 = SessionKeyUtil.b64url(key)
             UserDefaults.standard.set(b64, forKey: "lmh.invite.key.\(j.roomId)")
+            // 按 inviteId 也存一份: start() 时 roomId 未知, 断点续进要用它
+            UserDefaults.standard.set(b64, forKey: "lmh.invite.keyid.\(inviteId)")
 
             // 拉历史(temp 房间)并解密
             status = .chat
@@ -135,10 +148,15 @@ final class InviteChatViewModel: ObservableObject {
             connectWs()
         } catch let e as ApiError where e.status == 401 {
             errorMessage = "验证码错误,请重试"
+            status = .needCode
         } catch let e as ApiError where e.status == 429 {
             errorMessage = "尝试次数过多,请稍后再试"
+            status = .needCode
         } catch {
             errorMessage = "加入失败:\(error.localizedDescription)"
+            // 失败必须回退 status: 旧实现停在 .loading → 关掉 alert 后永久「正在验证邀请…」,
+            // 验证码输入页再也不出现。
+            status = .needCode
         }
     }
 
@@ -170,6 +188,8 @@ final class InviteChatViewModel: ObservableObject {
             // 持久化密钥(刷新后保留聊天记录)
             let b64 = SessionKeyUtil.b64url(key)
             UserDefaults.standard.set(b64, forKey: "lmh.invite.key.\(j.roomId)")
+            // 按 inviteId 也存一份: start() 时 roomId 未知, 断点续进要用它
+            UserDefaults.standard.set(b64, forKey: "lmh.invite.keyid.\(inviteId)")
 
             // 拉历史并解密
             status = .chat
@@ -179,13 +199,17 @@ final class InviteChatViewModel: ObservableObject {
             status = .error("邀请不存在")
         } catch {
             errorMessage = "加入失败:\(error.localizedDescription)"
+            // 同样回退 status(否则停在 .loading 永远转圈)
+            status = .error("加入失败:\(error.localizedDescription)")
         }
     }
 
     // MARK: - 历史
     private func loadHistory(key: SymmetricKey, roomId: String) async {
         do {
-            let h: TempAPI.HistoryResult = try await TempAPI.history(roomId, afterSeq: 0, limit: 500)
+            // 首屏取【最新一页】:beforeSeq=Int.max → 服务端 seq DESC = 最新 N 条(旧 afterSeq=0 返回最旧页,
+            // 导致 500 条上限的房间只显示最早 500 条、新消息不可见、lastSeq 错位)。
+            let h: TempAPI.HistoryResult = try await TempAPI.history(roomId, afterSeq: 0, beforeSeq: .max, limit: 500)
             append(history: h.messages, key: key, roomId: roomId, replacing: true)
             isReady = true
             statusText = "已连接 · 端到端加密"
@@ -286,9 +310,15 @@ final class InviteChatViewModel: ObservableObject {
     private func refreshWsToken() {
         statusText = "令牌失效,重新连接…"
         wsToken = nil
-        if let roomId, let key = sessionKey {
+        if let key = sessionKey {
             Task {
-                await join(code: UserDefaults.standard.string(forKey: "lmh.invite.code.\(self.inviteId)") ?? "")
+                // 账号模式必须走 joinAsAccount —— 旧实现一律 join(code:"") → 账号模式无验证码
+                // 会 400/401 必失败 → 账号邀请 wsToken 过期即永远断流。
+                if accountMode, accountToken != nil {
+                    await joinAsAccount(key: key)
+                } else {
+                    await join(code: UserDefaults.standard.string(forKey: "lmh.invite.code.\(self.inviteId)") ?? "")
+                }
             }
         }
     }

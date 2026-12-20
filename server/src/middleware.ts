@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { clientIp } from './ratelimit.js';
+import { db } from './db.js';
 import { jwtVerify, SignJWT } from 'jose';
 
 export interface AuthedUser {
@@ -47,6 +48,11 @@ export async function authRequired(req: Request, res: Response, next: NextFuncti
   try {
     const { payload } = await jwtVerify(token, enc.encode(config.jwtSecret));
     if (payload.role !== 'user') return res.status(401).json({ error: 'unauthorized' });
+    // 封禁校验: 旧实现只在登录/refresh/WS 建连处查 banned, authRequired 不查 →
+    // 被封用户持旧 JWT 仍可发消息、转/兑林币。这里每次强制检查(单行主键查询, 开销可忽略)。
+    const row = db.prepare('SELECT banned FROM users WHERE id=?').get(Number(payload.sub)) as { banned: number } | undefined;
+    if (!row) return res.status(401).json({ error: 'unauthorized' });
+    if (row.banned) return res.status(403).json({ error: 'banned' });
     req.user = { id: Number(payload.sub), deviceId: String(payload.device || 'default'), role: 'user' };
     next();
   } catch {

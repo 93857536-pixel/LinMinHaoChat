@@ -120,7 +120,8 @@ final class TempChatViewModel: ObservableObject {
 
     private func loadHistory() async {
         do {
-            let h: TempAPI.HistoryResult = try await TempAPI.history(roomId, afterSeq: 0, limit: 100)
+            // 首屏取【最新一页】:beforeSeq=Int.max → 服务端 seq DESC = 最新 N 条(旧 afterSeq=0 返回最旧页)
+            let h: TempAPI.HistoryResult = try await TempAPI.history(roomId, afterSeq: 0, beforeSeq: .max, limit: 100)
             append(history: h.messages, replacing: true)
             isReady = true
             statusText = "已连接 · 端到端加密"

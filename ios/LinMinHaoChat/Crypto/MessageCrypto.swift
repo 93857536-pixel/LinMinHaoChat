@@ -68,32 +68,28 @@ enum MessageCrypto {
     }
 
     /// 应用层消息格式:文本 {"t": "..."} / 附件 {"f": {...}}(与 web encodeMessageBody 一致)
+    /// 用 JSONSerialization 序列化(自动转义全部控制字符 \u0000–\u001F),
+    /// 手拼字符串只处理 \ " \n \r \t 会产出非法 JSON(粘贴含 \u{08} 等控制字符时)。
     static func encodeMessageBody(text: String) -> String {
-        // 手拼 JSON 避免转义差异(web 用 JSON.stringify)
-        let escaped = text
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\t", with: "\\t")
-        return "{\"t\":\"\(escaped)\"}"
+        if let data = try? JSONSerialization.data(withJSONObject: ["t": text], options: []),
+           let s = String(data: data, encoding: .utf8) {
+            return s
+        }
+        return "{\"t\":\"\(text)\"}"
     }
 
-    /// 引用回复消息格式: {"q":{"t":"<被引用文本>"},"t":"<新文本>"}
+    /// 引用回复消息格式: {"q":{"t":"<被引用文本>"}, "t":"<新文本>"}
     /// 与 web 端不冲突(web 不识别 q 字段,只会显示 t),iOS 端解析 q 渲染引用头。
     static func encodeMessageBody(text: String, quoteText: String? = nil) -> String {
-        func esc(_ s: String) -> String {
-            s.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "\n", with: "\\n")
-                .replacingOccurrences(of: "\r", with: "\\r")
-                .replacingOccurrences(of: "\t", with: "\\t")
-        }
+        var obj: [String: Any] = ["t": text]
         if let q = quoteText, !q.isEmpty {
-            let qq = String(q.prefix(200))
-            return "{\"q\":{\"t\":\"\(esc(qq))\"},\"t\":\"\(esc(text))\"}"
+            obj["q"] = ["t": String(q.prefix(200))]
         }
-        return "{\"t\":\"\(esc(text))\"}"
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+           let s = String(data: data, encoding: .utf8) {
+            return s
+        }
+        return "{\"t\":\"\(text)\"}"
     }
 
     struct DecodedBody {
@@ -110,6 +106,8 @@ enum MessageCrypto {
         var name: String
         var size: Int
         var mime: String
+        /// 语音时长(秒)。发送端已写进 f 对象, 旧结构体缺此字段导致接收端时长恒 nil。
+        var duration: Int?
     }
 
     static func decodeMessageBody(raw: String) -> DecodedBody {
@@ -127,12 +125,28 @@ enum MessageCrypto {
             quote = qt
         }
         if let t = obj["t"] as? String { return DecodedBody(text: t, attachment: nil, quote: quote) }
-        if let f = obj["f"] {
-            if let att = try? JSONDecoder().decode(AttachmentMeta.self, from: JSONSerialization.data(withJSONObject: f)) {
+        // 附件:{"f":{...}}。防御:恶意/畸形消息的 f 可能是任意 JSON 值(字符串/数字/数组/顶层标量),
+        // 直接喂给 JSONSerialization.data(withJSONObject:) 会对非容器类型抛 Objective-C 异常,
+        // Swift 的 try? 接不住 NSException → 进程 SIGABRT(同房间成员可远程触发)。
+        // 先 as? [String: Any] 校验, 非对象(或嵌套含非法值)一律当无附件处理。
+        if let f = obj["f"] as? [String: Any], isJSONSafe(f) {
+            if let data = try? JSONSerialization.data(withJSONObject: f, options: []),
+               let att = try? JSONDecoder().decode(AttachmentMeta.self, from: data) {
                 return DecodedBody(text: nil, attachment: att, quote: quote)
             }
         }
         return DecodedBody(text: nil, attachment: nil, quote: quote)
+    }
+
+    /// f 附件子树的纯 Swift 侧 JSON 兼容性校验(同 APIClient.jsonSafeData 思路):
+    /// 只允许 NSString/NSNumber/NSNull/NSArray/NSDictionary, 杜绝 ObjC 异常路径。
+    private static func isJSONSafe(_ v: Any) -> Bool {
+        switch v {
+        case is String, is NSNumber, is NSNull: return true
+        case let arr as [Any]: return arr.allSatisfy(isJSONSafe)
+        case let dict as [String: Any]: return dict.allSatisfy { _, x in isJSONSafe(x) }
+        default: return false
+        }
     }
 
     /// 林币卡片密文体(与 web 端 encodeCoinCard 一致):

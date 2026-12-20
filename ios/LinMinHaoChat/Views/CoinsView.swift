@@ -216,7 +216,8 @@ struct CoinsView: View {
             // 流水
             if !txns.isEmpty {
                 Section("近期流水") {
-                    ForEach(Array(txns.prefix(10)), id: \.balance) { t in
+                    // ⚠️ 不能用 id: \.balance —— transfer_settled(0 变动)或同余额相邻流水会撞 ID → 行丢失/错位
+                    ForEach(Array(txns.prefix(10).enumerated()), id: \.offset) { _, t in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(kindLabel(t.kind))

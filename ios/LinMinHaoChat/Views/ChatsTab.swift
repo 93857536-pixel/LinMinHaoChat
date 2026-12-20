@@ -9,6 +9,8 @@ final class ChatListViewModel: ObservableObject {
     @Published var rooms: [RoomMeta] = []
     @Published var pinnedRoomIds: Set<String> = []
     @Published var searchText = ""
+    /// 列表加载失败提示(保留旧数据, 不清空)
+    @Published var loadError: String?
 
     private static let pinnedKey = "lmh.chat.pinned.v1"
 
@@ -55,8 +57,14 @@ final class ChatListViewModel: ObservableObject {
         do {
             let result = try await ChatAPI.rooms(token: token)
             rooms = result.rooms.sorted { $0.createdAt > $1.createdAt }
+            loadError = nil
+            // 角标数据源: 旧实现 unreadRoomCount 全仓无赋值 → syncBadgeFromAppState 恒写 0
+            AppState.shared.unreadRoomCount = rooms.filter { $0.unread > 0 }.count
+            NotificationManager.shared.syncBadgeFromAppState()
         } catch {
-            rooms = []
+            // 加载失败保留旧列表(旧实现 rooms=[] 会让会话瞬间全消失显示「还没有会话」,
+            // 网络抖动/通道切换时用户会以为记录被清空)
+            loadError = "加载失败,下拉重试"
         }
     }
 
@@ -310,8 +318,15 @@ struct ChatsTab: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button {
-                vm.markReadLocally(room.id)
-                appState.chatListVersion += 1
+                // 先同步已读到服务端再刷新列表: 旧实现只清本地 unread 就 bump chatListVersion+
+                // 触发 loadRooms()→ GET /chat/rooms 返回的 unread 还是旧值, 红点立刻又冒回来。
+                Task {
+                    if let token = appState.authToken {
+                        _ = try? await ChatAPI.markRead(room.id, lastSeq: room.lastSeq, token: token)
+                    }
+                    vm.markReadLocally(room.id)
+                    appState.chatListVersion += 1
+                }
             } label: {
                 Label("已读", systemImage: "checkmark")
             }
@@ -319,7 +334,7 @@ struct ChatsTab: View {
             Button {
                 vm.toggleMuted(room.id)
             } label: {
-                Label(muted ? "开免打扰" : "关免打扰", systemImage: "bell.slash")
+                Label(muted ? "关闭免打扰" : "开启免打扰", systemImage: "bell.slash")
             }
             .tint(.orange)
             Button {
@@ -337,8 +352,13 @@ struct ChatsTab: View {
         }
         .contextMenu {
             Button {
-                vm.markReadLocally(room.id)
-                appState.chatListVersion += 1
+                Task {
+                    if let token = appState.authToken {
+                        _ = try? await ChatAPI.markRead(room.id, lastSeq: room.lastSeq, token: token)
+                    }
+                    vm.markReadLocally(room.id)
+                    appState.chatListVersion += 1
+                }
             } label: {
                 Label("标记已读", systemImage: "checkmark")
             }

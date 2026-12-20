@@ -111,8 +111,11 @@ tempRouter.post('/rooms/:id/messages', async (req, res) => {
   // 或由持有该账号 JWT 的请求提交;游客(g*)保持原行为(匿名房间本就不保证身份)。
   const claimedAnon = String(req.body?.anonId || '').slice(0, 24);
   if (/^u\d+$/.test(claimedAnon)) {
-    const issued = db.prepare('SELECT 1 FROM sessions WHERE device LIKE ? LIMIT 1')
-      .get(`temp:${roomId}:${claimedAnon}%`);
+    // ⚠️ 必须精确匹配(device = 'temp:<room>:<anon>'): 旧实现用 LIKE 'temp:room:u1%' 前缀匹配,
+    // u1 会命中 u12/u123 的会话 → 可冒充他人身份发言。严格 `=` 且不加 expires 过滤
+    // (wsToken 只活 5 分钟, 但游客/账号在原房间的身份应长期有效)。
+    const issued = db.prepare('SELECT 1 FROM sessions WHERE device = ? LIMIT 1')
+      .get(`temp:${roomId}:${claimedAnon}`);
     let identityOk = !!issued;
     if (!identityOk) {
       const h = String(req.headers.authorization || '');
@@ -148,9 +151,22 @@ tempRouter.post('/rooms/:id/messages', async (req, res) => {
   const aad = `${roomId}:${seq}:${now}`;
   const rel = store.saveMessageCipher(roomId, seq, Buffer.from(cipher, 'utf8'));
   const id = newId('m_');
-  db.prepare('INSERT INTO messages (id, room_id, kind, seq, sender_anon, cipher_path, iv, aad, meta_enc, ts) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(id, roomId, 'msg', seq, claimedAnon || null, rel, iv, aad, metaEnc, now);
-  db.prepare('UPDATE temp_rooms SET msg_count=?, last_activity=? WHERE id=?').run(seq, now, roomId);
+  // 插消息 + 更新 msg_count 必须同一事务(旧实现两句分开: 中途失败会让 msg_count 与真实
+  // 最大 seq 不一致 → 后续所有发送都 409 seq_conflict, 房间直接变砖)。事务内再校验一次 seq,
+  // 防止两个并发请求都通过上面的 expectedSeq 检查而写入重复序号。
+  const commit = db.transaction((): boolean => {
+    const cur = db.prepare('SELECT msg_count FROM temp_rooms WHERE id=?').get(roomId) as { msg_count: number } | undefined;
+    if (!cur || cur.msg_count + 1 !== seq) return false;
+    db.prepare('INSERT INTO messages (id, room_id, kind, seq, sender_anon, cipher_path, iv, aad, meta_enc, ts) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(id, roomId, 'msg', seq, claimedAnon || null, rel, iv, aad, metaEnc, now);
+    db.prepare('UPDATE temp_rooms SET msg_count=?, last_activity=? WHERE id=?').run(seq, now, roomId);
+    return true;
+  });
+  if (!commit()) {
+    try { store.deleteCipher(rel); } catch { /* 清理失败不影响响应 */ }
+    const latest = db.prepare('SELECT msg_count FROM temp_rooms WHERE id=?').get(roomId) as { msg_count: number } | undefined;
+    return res.status(409).json({ error: 'seq_conflict', seq: (latest?.msg_count ?? seq - 1) + 1 });
+  }
 
   broadcast(roomId, { type: 'msg', roomId, seq, id, anonId: claimedAnon || null, ts: now });
   res.json({ ok: true, seq, id, ts: now });

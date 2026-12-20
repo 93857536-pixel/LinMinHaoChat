@@ -235,6 +235,7 @@ struct AddMemberSheet: View {
     let onSelect: (Int) -> Void
     @State private var candidates: [FriendsAPI.SearchUser] = []
     @State private var isLoading = false
+    @State private var searchError: String?
     @Environment(\.dismiss) private var dismiss
     
     var body: some View {
@@ -256,7 +257,15 @@ struct AddMemberSheet: View {
                 .background(Color(.secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal)
-                
+
+                if let err = searchError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal)
+                        .padding(.top, 4)
+                }
+
                 List(candidates) { friend in
                     Button {
                         onSelect(friend.userId)
@@ -294,6 +303,10 @@ struct AddMemberSheet: View {
                 }
             }
             .task { await loadFriends() }
+            // 旧实现只在 .task 里搜一次 → 输入文字不触发搜索(列表永远是初始/空)
+            .onChange(of: searchQuery) { _, _ in
+                Task { await loadFriends() }
+            }
         }
     }
     
@@ -303,8 +316,10 @@ struct AddMemberSheet: View {
         defer { isLoading = false }
         do {
             candidates = try await FriendsAPI.search(searchQuery, token: token)
+            searchError = nil
         } catch {
-            print("[AddMember] search error: \(error)")
+            // 旧实现只 print → 界面显示「暂无其他成员」, 误导成没搜到人
+            searchError = "搜索失败:\(error.localizedDescription)"
         }
     }
 }

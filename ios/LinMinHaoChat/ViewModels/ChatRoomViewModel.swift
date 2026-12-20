@@ -20,7 +20,7 @@ final class ChatRoomViewModel: ObservableObject {
     @Published var coinStates: [String: CoinCardState] = [:]
 
     let roomId: String
-    private let token: String        // 账号 JWT
+    private var token: String        // 账号 JWT(4001 后可被静默续签刷新,故为 var)
     private let identity: DeviceIdentity
     private var keyCache: SymmetricKey?
 
@@ -96,7 +96,10 @@ final class ChatRoomViewModel: ObservableObject {
 
     private func loadHistory() async {
         do {
-            let result = try await ChatAPI.history(roomId, afterSeq: 0, limit: 100, token: token)
+            // 首屏取【最新一页】而非最旧:服务端 beforeSeq>0 走 seq DESC = 最新 N 条。
+            // 旧写法 afterSeq=0 返回最早 100 条,导致长房间新消息不可见、lastSeq 落后引发
+            // 409 跳段永久丢消息、markRead 压在错误位置。传 Int.max 恒为"取最新"。
+            let result = try await ChatAPI.history(roomId, afterSeq: 0, beforeSeq: .max, limit: 100, token: token)
             append(messages: result.messages, replacing: true)
             isReady = true
             statusText = "已连接 · 端到端加密"
@@ -141,9 +144,12 @@ final class ChatRoomViewModel: ObservableObject {
         }
         // 更新聊天列表预览(本地缓存,不上传)
         updatePreview()
-        // 非自己发的消息:通知角标+系统通知(前台不弹窗,只角标)
+        // 非自己发的消息:通知/角标。⚠️ 不再在这里判 isBackgrounded ——
+        // 旧实现 `if !otherMsgs.isEmpty && AppState.shared.isBackgrounded == false` 与
+        // onNewMessage 内部 `guard !isAppInForeground()` 互相否定 → 通知永远不发出。
+        // 前台/后台由 NotificationManager 自己判断(前台只更角标,后台弹窗)。
         let otherMsgs = newItems.filter { !$0.mine }
-        if !otherMsgs.isEmpty && AppState.shared.isBackgrounded == false {
+        if !otherMsgs.isEmpty {
             // App 在前台但不在当前房间:发通知
             Task { await NotificationManager.shared.onNewMessage(
                 inRoom: roomId,
@@ -165,12 +171,17 @@ final class ChatRoomViewModel: ObservableObject {
 
         var att: DecryptedMsg.AttachmentInfo?
         if let a = body.attachment {
-            att = DecryptedMsg.AttachmentInfo(attId: a.attId ?? "", name: a.name, size: a.size, mime: a.mime)
+            att = DecryptedMsg.AttachmentInfo(attId: a.attId ?? "", name: a.name, size: a.size, mime: a.mime, duration: a.duration)
         }
 
         // 林币卡片(kind=coin):密文体带 c=transfer|redpack
         let coin = body.coin
-        let displayText: String = coin?.previewText ?? body.attachment?.name ?? body.text ?? "(无法解析的消息)"
+        // 语音(audio/*)显示成「🎙️ 语音 (Ns)」而不是附件名 voice.m4a;
+        // 点击由 MessageBubbleView.onTapGesture 触发 onPlayVoice 播放(见 ChatView)。
+        var displayText: String = coin?.previewText ?? body.attachment?.name ?? body.text ?? "(无法解析的消息)"
+        if coin == nil, let a = body.attachment, a.mime.hasPrefix("audio/") {
+            displayText = a.duration.map { "🎙️ 语音 (\($0)s)" } ?? "🎙️ 语音"
+        }
 
         return DecryptedMsg(
             id: m.id, seq: m.seq, label: label, mine: mine,
@@ -454,15 +465,31 @@ final class ChatRoomViewModel: ObservableObject {
     }
 
     private func refreshWsToken() {
-        // 账号 JWT 长期有效,4001 极少发生;此处重订一次
+        // 4001 = 服务端短令牌/会话失效。旧实现只 pullNew 不换 URL、不重连:
+        //   ① self.token 是 let 快照,JWT 过期后 WS 永远拿旧令牌重连 → 1s 死循环;
+        //   ② REST 靠 AuthSession.silentRefresh() 静默续签仍可用,但 WS 的 URL 不随之更新。
+        // 修复:先静默续签刷新 token(AppState 同步回写),再用新令牌重建 WS 并立即重连。
         statusText = "重新连接…"
-        Task { await pullNew() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let fresh = await AuthSession.silentRefresh(), fresh != self.token {
+                self.token = fresh
+            }
+            // 用(可能已刷新的)token 重建 URL 并主动重连(ws.shouldReconnect 仍为 true)
+            if let url = self.buildWsURL() {
+                self.ws.connect(url: url)
+            }
+            await self.pullNew()
+        }
     }
 
     // MARK: - 发送
-    func send(_ text: String, quoteMsgId: String? = nil) async {
+    /// 返回是否发送成功: 失败时调用方把输入框文字回填(旧实现先清空输入框, 网络失败后
+    /// 长文本直接丢失只能重打, 且没有重试入口)。
+    @discardableResult
+    func send(_ text: String, quoteMsgId: String? = nil) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !sending, let sessionKey = keyCache else { return }
+        guard !trimmed.isEmpty, !sending, let sessionKey = keyCache else { return false }
         sending = true
         defer { sending = false }
 
@@ -494,8 +521,10 @@ final class ChatRoomViewModel: ObservableObject {
             messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
                                          text: trimmed, ts: r.ts, kind: "msg",
                                          quoteId: quoteMsgId, quoteText: quotedText))
+            return true
         } catch {
             errorMessage = "发送失败:\(error.localizedDescription)"
+            return false
         }
     }
 

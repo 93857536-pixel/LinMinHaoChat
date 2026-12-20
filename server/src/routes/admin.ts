@@ -98,25 +98,65 @@ adminRouter.post('/users/:id/ban', (req, res) => {
   res.json({ ok: true });
 });
 
-/** 删除账号 + 其私聊密文(密文按房间删除) */
+/** 删除账号 + 其独占(变空)房间的密文。
+ *  顺序: 事务内完成全部 DB 删除并【先】收集需删的文件路径; commit 成功【后】再删文件,
+ *  杜绝旧实现"文件先删、DB 因 FK 回滚"造成的全站密文不可恢复丢失。
+ *  群聊(仍有多成员)保留历史, 仅移除该用户的成员身份与会话密钥; 变空房间整体删除。
+ *  覆盖所有带 user_id FK 的表: user_keys/coin_ledger/friendships(双向)/
+ *  user_starred_messages/backup_files, 以及林币 v2 的 transfers/redpack/claims。 */
 adminRouter.delete('/users/:id', (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'bad_id' });
-  const roomIds = (db.prepare('SELECT room_id FROM room_members WHERE user_id=?').all(id) as { room_id: string }[]).map((r) => r.room_id);
-  const tx = db.transaction(() => {
-    const paths = db.prepare('SELECT cipher_path FROM messages WHERE room_id IN (SELECT room_id FROM room_members WHERE user_id=?)').all(id) as { cipher_path: string }[];
-    for (const p of paths) store.deleteCipher(p.cipher_path);
-    db.prepare('DELETE FROM messages WHERE room_id IN (SELECT room_id FROM room_members WHERE user_id=?)').run(id);
-    for (const rid of roomIds) {
+
+  const result = db.transaction(() => {
+    const rooms = db.prepare('SELECT room_id FROM room_members WHERE user_id=?').all(id) as { room_id: string }[];
+    // 删掉该用户后不再有其他成员的房间 = 变空, 需整体删除(含密文文件)
+    const emptied: string[] = [];
+    for (const { room_id } of rooms) {
+      const c = (db.prepare('SELECT COUNT(*) c FROM room_members WHERE room_id=?').get(room_id) as { c: number }).c;
+      if (c <= 1) emptied.push(room_id);
+    }
+    // 在删行【之前】收集变空房间的密文文件路径
+    const msgFiles: string[] = [];
+    const attFiles: string[] = [];
+    for (const rid of emptied) {
+      for (const p of db.prepare('SELECT cipher_path FROM messages WHERE room_id=?').all(rid) as { cipher_path: string }[]) msgFiles.push(p.cipher_path);
+      for (const p of db.prepare('SELECT cipher_path FROM attachments WHERE room_id=?').all(rid) as { cipher_path: string }[]) attFiles.push(p.cipher_path);
+    }
+    // 林币: 流水/已用码/转账/红包(含该用户发出的及抢过的)
+    db.prepare('DELETE FROM coin_ledger WHERE user_id=?').run(id);
+    db.prepare('DELETE FROM coin_codes WHERE used_by=?').run(id);
+    db.prepare('DELETE FROM coin_transfers WHERE from_user=? OR to_user=?').run(id, id);
+    db.prepare('DELETE FROM coin_redpack_claims WHERE user_id=?').run(id);
+    db.prepare('DELETE FROM coin_redpack WHERE sender_id=?').run(id);
+    // 社交/收藏/云备份(全带 user_id FK, 漏删会导致 users DELETE 回滚)
+    db.prepare('DELETE FROM user_starred_messages WHERE user_id=?').run(id);
+    db.prepare('DELETE FROM friendships WHERE user_id=? OR friend_id=?').run(id, id);
+    db.prepare('DELETE FROM backup_files WHERE user_id=?').run(id);
+    // 变空房间整体删除
+    for (const rid of emptied) {
+      db.prepare('DELETE FROM messages WHERE room_id=?').run(rid);
+      db.prepare('DELETE FROM attachments WHERE room_id=?').run(rid);
       db.prepare('DELETE FROM room_keys WHERE room_id=?').run(rid);
       db.prepare('DELETE FROM room_members WHERE room_id=?').run(rid);
-      db.prepare('DELETE FROM rooms WHERE id=? AND NOT EXISTS (SELECT 1 FROM room_members WHERE room_id=?)').run(rid, rid);
+      db.prepare('DELETE FROM rooms WHERE id=?').run(rid);
     }
+    // 仍保留的群聊: 只移除该用户的成员身份与会话密钥, 历史留给其他成员
+    for (const { room_id } of rooms) {
+      if (emptied.includes(room_id)) continue;
+      db.prepare('DELETE FROM room_keys WHERE room_id=? AND member_user_id=?').run(room_id, id);
+      db.prepare('DELETE FROM room_members WHERE room_id=? AND user_id=?').run(room_id, id);
+    }
+    // 用户本体
     db.prepare('DELETE FROM user_keys WHERE user_id=?').run(id);
     db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
     db.prepare('DELETE FROM users WHERE id=?').run(id);
-  });
-  tx();
+    return { msgFiles, attFiles };
+  })();
+
+  // 事务已 commit(DB 一致), 现在安全地删文件; 单条失败只留孤儿文件, 不影响数据一致性
+  for (const p of result.msgFiles) { try { store.deleteCipher(p); } catch { /* 孤儿文件, 由清理任务兜底 */ } }
+  for (const p of result.attFiles) { try { store.deleteCipher(p); } catch { /* 同上 */ } }
   audit('user_delete', `user=${id}`);
   logger.warn('admin_user_deleted', { id });
   res.json({ ok: true });

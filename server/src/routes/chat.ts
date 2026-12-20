@@ -75,8 +75,10 @@ chatRouter.post('/rooms', (req, res) => {
   for (const m of members) {
     db.prepare('INSERT OR IGNORE INTO room_members (room_id, user_id, joined_at) VALUES (?,?,?)').run(roomId, m, now);
   }
-  // 存 wrapped keys(每成员每设备)
-  const ins = db.prepare('INSERT OR REPLACE INTO room_keys (room_id, member_user_id, device_id, wrapped_key) VALUES (?,?,?,?)');
+  // 存 wrapped keys(每成员每设备)。
+  // ⚠️ 用 INSERT OR IGNORE 而非 OR REPLACE: 已存在的 (room, member, device) 密钥不可被
+  //    任意成员覆盖(否则可篡改他人密钥包→永久失联)。新设备是新的 device_id 行, 仍可插入。
+  const ins = db.prepare('INSERT OR IGNORE INTO room_keys (room_id, member_user_id, device_id, wrapped_key) VALUES (?,?,?,?)');
   const tx = db.transaction(() => {
     for (const wk of wrappedKeys) {
       const uid = Number(wk.userId);
@@ -136,8 +138,16 @@ chatRouter.post('/rooms/:id/keys', (req, res) => {
   // ⚠️ 目标必须是本房间成员:否则任意成员可给任意账号/设备写入或覆盖密钥包
   // (INSERT OR REPLACE 会覆盖他人已上传的 wrapped key → 密钥包篡改/DoS)
   if (!isMember(roomId, uid)) return res.status(403).json({ error: 'target_not_member' });
-  db.prepare('INSERT OR REPLACE INTO room_keys (room_id, member_user_id, device_id, wrapped_key) VALUES (?,?,?,?)')
+  // 只能【新增】不能【覆盖】: 已存在的 (room,member,device) 密钥拒绝改写(INSERT OR IGNORE),
+  // 否则成员 A 传 userId=B 即可覆盖 B 的会话密钥。新设备是新 device_id 行, 仍可插入。
+  const ins = db.prepare('INSERT OR IGNORE INTO room_keys (room_id, member_user_id, device_id, wrapped_key) VALUES (?,?,?,?)')
     .run(roomId, uid, dev, key);
+  if (ins.changes === 0) {
+    // 幂等: 已存在相同 key 则视为成功(客户端重试安全); 不同则拒绝覆盖
+    const cur = db.prepare('SELECT wrapped_key FROM room_keys WHERE room_id=? AND member_user_id=? AND device_id=?')
+      .get(roomId, uid, dev) as { wrapped_key: string } | undefined;
+    if (!cur || cur.wrapped_key !== key) return res.status(409).json({ error: 'key_exists' });
+  }
   logger.info('room_key_added', { roomId, for: uid, by: req.user!.id });
   res.json({ ok: true });
 });
@@ -379,6 +389,7 @@ chatRouter.get('/starred', (req, res) => {
   
   const result = rows.map(r => ({
     msgId: r.msg_id,
+    id: r.msg_id,        // iOS StarredMsg 以 `id` 为 Identifiable 主键;同时保留 msgId 兼容 web
     roomId: r.room_id,
     seq: r.seq,
     ts: r.ts,

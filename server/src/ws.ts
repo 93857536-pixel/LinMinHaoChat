@@ -34,11 +34,13 @@ function hashToken(t: string): string {
   return crypto.createHash('sha256').update(t).digest('hex');
 }
 
-/** 解析客户端真实 IP(只信任 nginx 设置的 X-Forwarded-For 首值,与 ratelimit.clientIp 一致) */
+/** 解析客户端真实 IP(取 nginx 追加的 X-Forwarded-For 末值,与 ratelimit.clientIp 一致;
+ *  首值可被客户端伪造,已改为末值以免绕过限流) */
 function connIp(req: { headers: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string } }): string {
   const xff = req.headers['x-forwarded-for'];
-  if (Array.isArray(xff)) return String(xff[0]).split(',')[0].trim();
-  if (typeof xff === 'string' && xff.length > 0) return xff.split(',')[0].trim();
+  const pick = (s: string) => { const parts = s.split(',').map((p) => p.trim()).filter(Boolean); return parts.length ? parts[parts.length - 1] : ''; };
+  if (Array.isArray(xff)) { const v = pick(xff.join(',')); if (v) return v; }
+  else if (typeof xff === 'string' && xff.length > 0) { const v = pick(xff); if (v) return v; }
   return req.socket?.remoteAddress || 'unknown';
 }
 

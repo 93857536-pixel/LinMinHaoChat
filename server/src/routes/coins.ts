@@ -394,6 +394,16 @@ coinsRouter.post('/redpack/:id/claim', (req, res) => {
   if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
 
   const now = Date.now();
+  // 过期判定必须放在【事务之外】: 旧实现在 db.transaction 内部调 expireRedpackIfDue(做退款)
+  // 紧接着 throw → 整个事务回滚, 退款也一起被回滚掉(发主的钱卡死)。
+  const preRp = db.prepare('SELECT * FROM coin_redpack WHERE id=?').get(id) as
+    | { id: number; room_id: string; sender_id: number; remain_amount: number; remain_count: number;
+        status: string; expires_at: number }
+    | undefined;
+  if (preRp && preRp.status === 'active' && preRp.remain_count > 0 && preRp.expires_at < now) {
+    expireRedpackIfDue(preRp);
+    return res.status(409).json({ error: 'expired' });
+  }
   try {
     const r = db.transaction(() => {
       const rp = db.prepare('SELECT * FROM coin_redpack WHERE id=?').get(id) as
@@ -407,7 +417,8 @@ coinsRouter.post('/redpack/:id/claim', (req, res) => {
       if (rp.status === 'refunded') throw Object.assign(new Error('expired'), { status: 409 });
       if (rp.status === 'finished' || rp.remain_count <= 0) throw Object.assign(new Error('finished'), { status: 409 });
       if (rp.remain_count > 0 && rp.expires_at < now) {
-        expireRedpackIfDue(rp);
+        // 走到这里说明是「检查后到事务开始前」刚过期的竞态: 由事务外那次 expire 处理,
+        // 这里只回 409(不能再在事务内 expire, 会被 throw 回滚)
         throw Object.assign(new Error('expired'), { status: 409 });
       }
       if (!isMemberOfRoom(rp.room_id, me)) throw Object.assign(new Error('not_member'), { status: 403 });
@@ -420,9 +431,14 @@ coinsRouter.post('/redpack/:id/claim', (req, res) => {
       } else {
         const cap = Math.max(1, Math.floor((2 * rp.remain_amount) / rp.remain_count));
         share = 1 + Math.floor(Math.random() * cap);
+        // 必须给后面留够: 剩余金额 - share >= 剩余份数 - 1 (每份至少 1 币), 否则末份会出现 0 币
+        const maxShare = rp.remain_amount - (rp.remain_count - 1);
+        if (share > maxShare) share = Math.max(1, maxShare);
         if (share > rp.remain_amount) share = rp.remain_amount;
       }
-      const insClaim = db.prepare('INSERT INTO coin_redpack_claims (rp_id, user_id, amount, ts) VALUES (?,?,?,?)');
+      // ⚠️ INSERT OR IGNORE: (rp_id,user_id) 有唯一索引, 旧实现直接 INSERT + 判 changes==0,
+      // 重复领取会抛 SQLITE_CONSTRAINT → 500 internal_error(前端只显示"领取失败")。
+      const insClaim = db.prepare('INSERT OR IGNORE INTO coin_redpack_claims (rp_id, user_id, amount, ts) VALUES (?,?,?,?)');
       const cr = insClaim.run(rp.id, me, share, now);
       if (cr.changes === 0) throw Object.assign(new Error('already_claimed'), { status: 409 });
       db.prepare(
@@ -485,15 +501,21 @@ function expireRedpackIfDue(rp: {
   id: number; room_id: string; sender_id: number; remain_amount: number; remain_count: number;
   status: string; expires_at: number;
 }): boolean {
-  const r = db.prepare("UPDATE coin_redpack SET status='refunded' WHERE id=? AND status='active'").run(rp.id);
-  if (r.changes === 0) return false;
-  if (rp.remain_amount > 0) {
-    const u = db.prepare('SELECT coins FROM users WHERE id=?').get(rp.sender_id) as { coins: number };
-    const next = u.coins + rp.remain_amount;
-    db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(next, Date.now(), rp.sender_id);
-    db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
-      .run(rp.sender_id, rp.remain_amount, next, 'redpack_refund', rp.id, `红包#${rp.id} 超时退回`, Date.now());
-  }
+  // 事务化: 改状态 + 退币 + 记账必须原子(旧实现三条语句无事务, 中途失败会"标记已退但钱没退")
+  const tx = db.transaction(() => {
+    const r = db.prepare("UPDATE coin_redpack SET status='refunded' WHERE id=? AND status='active'").run(rp.id);
+    if (r.changes === 0) return false;
+    if (rp.remain_amount > 0) {
+      const u = db.prepare('SELECT coins FROM users WHERE id=?').get(rp.sender_id) as { coins: number };
+      const next = u.coins + rp.remain_amount;
+      db.prepare('UPDATE users SET coins=?, coins_updated_at=? WHERE id=?').run(next, Date.now(), rp.sender_id);
+      db.prepare('INSERT INTO coin_ledger (user_id, amount, balance, kind, counter_id, note, ts) VALUES (?,?,?,?,?,?,?)')
+        .run(rp.sender_id, rp.remain_amount, next, 'redpack_refund', rp.id, `红包#${rp.id} 超时退回`, Date.now());
+    }
+    return true;
+  });
+  const changed = tx();
+  if (!changed) return false;
   logger.info('coin_redpack_expired', { id: rp.id, by: rp.sender_id, refund: rp.remain_amount });
   broadcastCoinsRoom(rp.room_id, { type: 'coin_redpack_update', rpId: rp.id, status: 'refunded', roomId: rp.room_id });
   notifyUserCoins(rp.sender_id, { type: 'coin_redpack_update', rpId: rp.id, status: 'refunded', roomId: rp.room_id });
@@ -510,9 +532,17 @@ coinsRouter.post('/redeem', (req, res) => {
   if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
 
   const tx = db.transaction(() => {
-    const row = db.prepare('SELECT id, amount, expires_at, used_by FROM coin_codes WHERE code=?').get(code) as
-      | { id: number; amount: number; expires_at: number; used_by: number | null } | undefined;
+    const row = db.prepare(
+      'SELECT id, amount, expires_at, used_by, created_by FROM coin_codes WHERE code=?'
+    ).get(code) as
+      | { id: number; amount: number; expires_at: number; used_by: number | null; created_by: string }
+      | undefined;
     if (!row) throw Object.assign(new Error('code_not_found'), { status: 404 });
+    // 订单号(/charge 生成, created_by='order')仅作人工对账参考, 不可由用户自行兑换 ——
+    // 否则任意登录用户把订单号当充值码 redeem 即可无限印钱。只有管理员签发的码可兑换。
+    if (row.created_by === 'order') {
+      throw Object.assign(new Error('order_pending_admin_confirm'), { status: 409 });
+    }
     if (row.used_by != null) throw Object.assign(new Error('code_used'), { status: 409 });
     if (row.expires_at < Date.now()) throw Object.assign(new Error('code_expired'), { status: 410 });
     db.prepare("UPDATE coin_codes SET used_by=?, used_at=? WHERE id=? AND used_by IS NULL")
@@ -569,8 +599,9 @@ coinsRouter.post('/charge', (req, res) => {
       amount,
       channel,
       status: 'pending',
-      // 人工对账说明:付款后请联系管理员确认到账,确认后即可兑换
-      instruction: '请通过所选通道完成付款,然后使用订单号在「兑换」处确认到账',
+      // 人工对账说明:付款后订单号仅供管理员对账, 到账由管理员确认后发放;
+      // 订单号本身不可兑换(防用户自助印钱)。
+      instruction: '请通过所选通道完成付款。付款后请联系管理员确认到账,确认后即可使用充值码兑换。',
     },
   });
 });
@@ -618,10 +649,12 @@ coinsAdminRouter.post('/grant', (req, res) => {
     return res.status(400).json({ error: 'bad_amount' });
   }
   if (amount > 0) {
-    postLedger(userId, amount, amount > 0 ? 'admin_grant' : 'admin_revoke', null,
+    postLedger(userId, amount, 'admin_grant', null,
       note ? `${note} [${channel}]` : `[${channel}]`);
   } else {
-    postLedger(userId, -amount, 'admin_revoke', null, note ? `${note} [${channel}]` : `[${channel}]`);
+    // amount<0 即撤销:postLedger 直接吃负数扣币(内部 next<0 会 402),
+    // 切勿写 -amount(会把负金额取正、反向加币)。
+    postLedger(userId, amount, 'admin_revoke', null, note ? `${note} [${channel}]` : `[${channel}]`);
   }
   adminAudit('coin_grant', `user=${userId} amount=${amount} channel=${channel}`);
   logger.warn('coin_admin_grant', { userId, amount, channel, by: config.adminUser });

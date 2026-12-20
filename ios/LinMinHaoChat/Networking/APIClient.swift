@@ -152,7 +152,28 @@ enum APIClient {
 
     /// 原始字节请求(附件上传/下载;AvatarAPI 需自定义 cachePolicy 复用)
     static func sendRaw(_ req: URLRequest) async throws -> Data {
-        let (data, resp) = try await session.data(for: req)
+        let data: Data, resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            // 传输层失败(断网/超时/TLS)归类为 ApiError: 旧实现直接冒泡 URLError →
+            // NetworkChannel.noteFailure 不计数(通道自愈失效), 且调用方 catch ApiError 拿不到消息,
+            // 界面回落到英文 error.localizedDescription。
+            NetworkChannel.shared.noteFailure()
+            let ns = error as NSError
+            let msg: String
+            switch ns.code {
+            case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+                msg = "网络未连接,请检查网络"
+            case NSURLErrorTimedOut:
+                msg = "请求超时,请重试"
+            case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost:
+                msg = "无法连接服务器,请稍后重试"
+            default:
+                msg = "网络错误,请重试"
+            }
+            throw ApiError(status: -1, message: msg)
+        }
         guard let http = resp as? HTTPURLResponse else {
             NetworkChannel.shared.noteFailure()
             throw ApiError(status: -1, message: "网络错误")
@@ -446,8 +467,11 @@ enum TempAPI {
         return result
     }
 
-    static func history(_ roomId: String, afterSeq: Int = 0, limit: Int = 100) async throws -> HistoryResult {
-        try await APIClient.request("/temp/rooms/\(roomId)/messages?afterSeq=\(afterSeq)&limit=\(limit)") as HistoryResult
+    static func history(_ roomId: String, afterSeq: Int = 0, beforeSeq: Int = 0, limit: Int = 100) async throws -> HistoryResult {
+        // beforeSeq>0 时服务端走「seq<beforeSeq ORDER BY seq DESC」= 最新一页;传 Int.max 即取最新 N 条
+        var q = "/temp/rooms/\(roomId)/messages?afterSeq=\(afterSeq)&limit=\(limit)"
+        if beforeSeq > 0 { q += "&beforeSeq=\(beforeSeq)" }
+        return try await APIClient.request(q) as HistoryResult
     }
 
     static func leave(_ roomId: String) async throws -> Empty {

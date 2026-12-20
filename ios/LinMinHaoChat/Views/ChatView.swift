@@ -31,6 +31,9 @@ actor VoiceRecorder {
     
     func stopRecording() async -> URL? {
         guard let r = recorder else { return nil }
+        // 停录前捕获最终时长: tick 每 0.25s 才刷一次, 直接 r.stop() 后 currentTime 归零/不可读,
+        // 最后一段不足 0.25s 且原实现根本没回写 _lastDuration → 语音时长恒 0。
+        _lastDuration = r.currentTime
         timer?.invalidate(); timer = nil
         r.stop()
         do { try engine.inputNode.removeTap(onBus: 0) } catch {}
@@ -112,6 +115,8 @@ struct ChatView: View {
     @State private var peerUserId: Int?
     /// 林币操作结果提示
     @State private var coinNotice: String?
+    /// 红包/转账 sheet 内的行内错误(旧实现只写 coinNotice → toast 被 sheet 遮住, 用户点发送毫无反馈)
+    @State private var sheetError: String?
     
     private let recorder = VoiceRecorder()
     private let audioPlayer = AVAudioPlayerCache()
@@ -249,10 +254,10 @@ struct ChatView: View {
             // 「林币」菜单: 发红包(群) / 转账(私聊)
             Menu {
                 if roomType == "group" {
-                    Button { showRedpackSheet = true } label: { Label("发红包", systemImage: "gift.fill") }
+                    Button { sheetError = nil; showRedpackSheet = true } label: { Label("发红包", systemImage: "gift.fill") }
                 }
                 if peerUserId != nil {
-                    Button { showTransferSheet = true } label: { Label("转账", systemImage: "arrow.left.arrow.right") }
+                    Button { sheetError = nil; showTransferSheet = true } label: { Label("转账", systemImage: "arrow.left.arrow.right") }
                 }
                 if roomType != "group" && peerUserId == nil {
                     Text("暂无可用的林币操作")
@@ -281,17 +286,27 @@ struct ChatView: View {
                             Task { await sendAttachment(img) }
                             return
                         }
+                        // 文件/视频附件待发: 优先发送选好的文件(旧逻辑漏了这条分支,
+                        // 选完文件点发送键会掉进 startRecording 开始录音,附件永远发不出去)
+                        if let url = selectedFileURL {
+                            Task { await sendFileAt(url: url) }
+                            return
+                        }
                         if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             let text = inputText; inputText = ""
                             let qid = quoteMsg?.id
                             if let qm = quoteMsg { viewModel.markQuoteRef(qm, qm.text) }
-                            Task { await viewModel.send(text, quoteMsgId: qid) }
+                            Task {
+                                // 发送失败(inputText 未被新内容占用时)把原文回填, 避免长文本丢失
+                                let ok = await viewModel.send(text, quoteMsgId: qid)
+                                if !ok && inputText.isEmpty { inputText = text }
+                            }
                             quoteMsg = nil
                         } else {
                             startRecording()
                         }
                     } label: {
-                        if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFileURL != nil {
                             Image(systemName: "paperplane.fill").font(.system(size: 18))
                                 .frame(width: 38, height: 38)
                                 .background(Color.accentColor, in: Circle()).foregroundStyle(.white)
@@ -301,7 +316,7 @@ struct ChatView: View {
                                 .background(Color.accentColor, in: Circle()).foregroundStyle(.white)
                         }
                     }
-                    .disabled(isSending && selectedImage != nil)
+                    .disabled((isSending || fileSending) && (selectedImage != nil || selectedFileURL != nil || !inputText.isEmpty))
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8)
         }
@@ -390,38 +405,71 @@ struct ChatView: View {
         }
         .onAppear { loadStarred() }
         .task { await setupAudioSession() }
+        // 离开聊天页断开 WS(旧实现从未 leave() → 每次进入新聊天都新建一条 WS 且旧连接不断开,
+        // 切换多次后连接/回调累积; TempChatView/InviteChatView 都有 onDisappear, 唯独账号聊天漏了)
+        .onDisappear { viewModel.leave() }
     }
     
     // MARK: - 录音控制
+    /// 仅配置音频 session(可进页静默调用)。**不再**检查麦克风权限——
+    /// 旧实现进页即读 recordPermission,未授权用户打开任意聊天页都会被全屏
+    /// alert「需要麦克风权限」打断;权限请求挪到用户真正点录音键时(见 startRecording)。
     private func setupAudioSession() async {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-            let status = AVAudioSession.sharedInstance().recordPermission
-            if status != .granted { errorMessage = "需要麦克风权限以发送语音消息" }
         } catch {
+            // 音频 session 配置失败不阻断聊天(文字/附件仍可用),静默降级
             errorMessage = "音频设置失败: \(error.localizedDescription)"
         }
     }
-    
+
     private func startRecording() {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("voice_\(UUID().uuidString).m4a")
-        recordingURL = url
+        // 真正点录音键时才请求麦克风权限;拒绝才提示(旧实现从未调 requestRecordPermission)
+        switch AVAudioSession.sharedInstance().recordPermission {
+        case .granted: break
+        case .denied:
+            errorMessage = "麦克风被禁用,请到 设置→隐私→麦克风 允许后重试"
+            return
+        @unknown default: break
+        }
         Task {
             do {
+                // AVAudioSession 没有 async 版本的 requestRecordPermission, 用 continuation 桥接
+                let granted = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    AVAudioSession.sharedInstance().requestRecordPermission { ok in
+                        cont.resume(returning: ok)
+                    }
+                }
+                guard granted else {
+                    errorMessage = "麦克风被禁用,请到 设置→隐私→麦克风 允许后重试"
+                    return
+                }
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("voice_\(UUID().uuidString).m4a")
+                recordingURL = url
                 try await recorder.startRecording(url: url)
                 isRecording = true
+                // 实时刷新录音秒数(旧实现 recordDuration 从未被赋值, 指示器永远「0s」)
+                recordDuration = 0
+                Task { @MainActor in
+                    while isRecording {
+                        recordDuration = await recorder.currentDuration
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                }
             } catch {
+                isRecording = false
                 errorMessage = (error as? VoiceError)?.errorDescription ?? "录音失败"
             }
         }
     }
-    
+
     private func stopRecording() async {
         isRecording = false
-        guard let url = await recorder.stopRecording() else { return }
-        recordDuration = 0
-        let dur = Int(recordDuration)
-        await sendVoice(url: url, duration: dur)
+        // 停录前取真实时长(旧实现先 recordDuration=0 再 Int(recordDuration) → 时长恒 0,
+        // 气泡「语音 (0s)」+ 播放 0ms 即停)。VoiceRecorder 在停止时回写已录时长。
+        let url = await recorder.stopRecording()
+        let dur = max(1, Int(await recorder.currentDuration))
+        if let url { await sendVoice(url: url, duration: dur) }
     }
     
     private func cancelRecording() {
@@ -462,8 +510,12 @@ struct ChatView: View {
             let ts = TimeUtil.nowMs
             let encData = try MessageCrypto.encryptAttachment(sessionKey: sessionKey, data: data, roomId: session.roomId, ts: ts)
             let upload = try await AttachmentAPI.upload(roomId: session.roomId, mimeType: mime, data: encData, token: token)
-            let attMeta = "{\"f\":{\"attId\":\"\(upload.attId)\",\"name\":\"\(filename)\",\"size\":\(data.count),\"mime\":\"\(mime)\"}}"
-            let plainMeta = "{\"attId\":\"\(upload.attId)\",\"mime\":\"\(mime)\",\"size\":\(data.count)}"
+            // ⚠️ 用 JSONSerialization 生成, 不要字符串拼接: 文件名可能含引号/反斜杠/换行
+            // (iOS 文件系统允许), 拼出非法 JSON → 对方 decodeMessageBody 失败显示「无法解析的消息」。
+            let metaObj: [String: Any] = ["attId": upload.attId, "mime": mime, "size": data.count]
+            let plainMeta = (try? JSONSerialization.data(withJSONObject: metaObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            let attObj: [String: Any] = ["f": ["attId": upload.attId, "name": filename, "size": data.count, "mime": mime]]
+            let attMeta = (try? JSONSerialization.data(withJSONObject: attObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             // 409 seq 冲突: 对齐服务端期望序号后重新加密再发, 最多 3 次(与 web 一致)
             var r: ChatAPI.SendResult?
             for _ in 0..<3 {
@@ -562,7 +614,7 @@ struct ChatView: View {
             }
             guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             let attInfo = DecryptedMsg.AttachmentInfo(attId: upload.attId, name: "voice.m4a", size: data.count, mime: "audio/aac", duration: duration)
-            viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true, text: "🎙️ 语音 (\(Int(recordDuration))s)", ts: r.ts, kind: "attachment", att: attInfo, isRead: true))
+            viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true, text: "🎙️ 语音 (\(duration)s)", ts: r.ts, kind: "attachment", att: attInfo, isRead: true))
             viewModel.nextSeq = r.seq + 1
             viewModel.updatePreview()
         } catch {
@@ -646,6 +698,11 @@ struct ChatView: View {
     private var redpackSheet: some View {
         NavigationView {
             Form {
+                if let err = sheetError {
+                    Section {
+                        Text(err).font(.callout).foregroundStyle(.red)
+                    }
+                }
                 Section("红包金额") {
                     TextField("总金额(林币)", text: $rpAmount).keyboardType(.numberPad).lmhFieldBox()
                     TextField("份数(每份至少 1 币)", text: $rpCount).keyboardType(.numberPad).lmhFieldBox()
@@ -680,6 +737,11 @@ struct ChatView: View {
     private var transferSheet: some View {
         NavigationView {
             Form {
+                if let err = sheetError {
+                    Section {
+                        Text(err).font(.callout).foregroundStyle(.red)
+                    }
+                }
                 Section("转账") {
                     TextField("金额(林币)", text: $tfAmount).keyboardType(.numberPad).lmhFieldBox()
                     TextField("备注(可选)", text: $tfNote).lmhFieldBox()
@@ -710,17 +772,18 @@ struct ChatView: View {
 
     /// POST /coins/redpack/send → 发卡片消息(kind=coin)
     private func sendRedpack() async {
+        sheetError = nil
         guard let token = AppState.shared.authToken else {
-            coinNotice = "未登录"; return
+            sheetError = "未登录"; return
         }
         guard let amount = Int(rpAmount), amount >= 1 else {
-            coinNotice = "总金额需为 ≥1 的整数"; return
+            sheetError = "总金额需为 ≥1 的整数"; return
         }
         guard let count = Int(rpCount), count >= 1 else {
-            coinNotice = "份数需为 ≥1 的整数"; return
+            sheetError = "份数需为 ≥1 的整数"; return
         }
         guard count <= amount else {
-            coinNotice = "总金额不能少于份数(每份至少 1 币)"; return
+            sheetError = "总金额不能少于份数(每份至少 1 币)"; return
         }
         isSending = true
         defer { isSending = false }
@@ -744,19 +807,20 @@ struct ChatView: View {
             case "rate_limited": "操作过于频繁,请稍后"
             default: "发红包失败,请重试"
             }
-            coinNotice = text
+            sheetError = text
         } catch {
-            coinNotice = "发红包失败:\(error.localizedDescription)"
+            sheetError = "发红包失败:\(error.localizedDescription)"
         }
     }
 
     /// POST /coins/transfer(挂起)→ 发转账卡片(kind=coin)
     private func sendTransfer() async {
+        sheetError = nil
         guard let token = AppState.shared.authToken, let to = peerUserId else {
-            coinNotice = "无法确定收款人"; return
+            sheetError = "无法确定收款人"; return
         }
         guard let amount = Int(tfAmount), amount >= 1 else {
-            coinNotice = "金额需为 ≥1 的整数"; return
+            sheetError = "金额需为 ≥1 的整数"; return
         }
         isSending = true
         defer { isSending = false }
@@ -780,9 +844,9 @@ struct ChatView: View {
             case "user_banned": "对方账号不可收款"
             default: "转账失败,请重试"
             }
-            coinNotice = text
+            sheetError = text
         } catch {
-            coinNotice = "转账失败:\(error.localizedDescription)"
+            sheetError = "转账失败:\(error.localizedDescription)"
         }
     }
 
@@ -931,7 +995,13 @@ struct ChatView: View {
         guard let token = AppState.shared.authToken else { return }
         do {
             let result = try await ChatAPI.rooms(token: token)
-            rooms = result.rooms.map { ($0.id, $0.nameEnc ?? "未命名") }
+            // nameEnc 是客户端加密的 iv:ct(服务端永不存明文), 直接显示是 base64 乱码。
+            // 与 ChatsTab 一致: 优先读本地 label 缓存, 缺省按类型兜底。
+            rooms = result.rooms.map { room in
+                let name = UserDefaults.standard.string(forKey: "lmh.room.label.\(room.id)")
+                    ?? (room.type == "dm" ? "私聊" : "群聊")
+                return (room.id, name)
+            }
         } catch {
             errorMessage = "加载房间列表失败"
         }
@@ -939,15 +1009,25 @@ struct ChatView: View {
     
     private func forwardToRoom(_ targetRoomId: String) async {
         guard let msg = forwardMsg,
-              let token = AppState.shared.authToken,
-              let sessionKey = viewModel.currentSessionKey else {
+              let token = AppState.shared.authToken else {
             errorMessage = "转发失败"
             return
         }
         isForwarding = true
         defer { isForwarding = false }
-        
+
         do {
+            // 转发必须用【目标房间】的会话密钥加密:AES 消息密钥由 (roomKey, roomId, seq, ts) 派生,
+            // 各房间 roomKey 独立。旧实现拿当前房间密钥加密却写 targetRoomId 的 AAD,
+            // 目标房间成员解密必然失败 → 消息被静默丢弃。
+            let targetKey: SymmetricKey
+            if targetRoomId == session.roomId {
+                guard let cur = viewModel.currentSessionKey else { errorMessage = "当前会话密钥未就绪"; return }
+                targetKey = cur
+            } else {
+                targetKey = try await fetchTargetRoomKey(targetRoomId: targetRoomId, token: token)
+            }
+
             let ts = TimeUtil.nowMs
             let forwardedText = "↪ 转发: \(msg.text)"
             // seq 起点用目标房间的 lastSeq(当前房间的本地水位对目标房无效,直接用会 409);
@@ -959,7 +1039,7 @@ struct ChatView: View {
             // 409 seq 冲突: 以服务端期望 seq 对齐后重新加密再发, 最多 3 次(与 web 一致)
             var r: ChatAPI.SendResult?
             for _ in 0..<3 {
-                let enc = try MessageCrypto.encryptMessage(sessionKey: sessionKey,
+                let enc = try MessageCrypto.encryptMessage(sessionKey: targetKey,
                                                            plaintext: MessageCrypto.encodeMessageBody(text: forwardedText),
                                                            roomId: targetRoomId, seq: targetSeq, ts: ts)
                 do {
@@ -975,15 +1055,31 @@ struct ChatView: View {
                 }
             }
             guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
-            
-            viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
-                                                   text: forwardedText, ts: r.ts, kind: "msg"))
-            
+
+            // 本地回显仅当目标是当前房间(转发到其他房间时不该污染当前消息流/序号水位)
+            if targetRoomId == session.roomId {
+                viewModel.messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
+                                                       text: forwardedText, ts: r.ts, kind: "msg"))
+            }
+
             showForwardSheet = false
             forwardMsg = nil
         } catch {
             errorMessage = "转发失败: \(error.localizedDescription)"
         }
+    }
+
+    /// 拉取目标房间的会话密钥(仅当目标房 != 当前房):取目标房"我的设备"wrapped key,
+    /// 用本机身份 ECDH 解包。同 ChatRoomViewModel.openRoom 的解包逻辑。
+    private func fetchTargetRoomKey(targetRoomId: String, token: String) async throws -> SymmetricKey {
+        guard let myKeys = IdentityStore.load() else { throw CryptoError.missingIdentity }
+        let keysResult = try await KeysAPI.roomKeys(targetRoomId, deviceId: session.identity.deviceId, token: token)
+        for wrapped in keysResult.keys {
+            if let key = try? IdentityCrypto.unwrapSessionKey(wrapped: wrapped, myKeys: myKeys) {
+                return key
+            }
+        }
+        throw CryptoError.missingIdentity
     }
     
     private func copyToClipboard(_ text: String) {
@@ -1084,8 +1180,15 @@ actor AVAudioPlayerCache {
             p.play()
             activeURL = url
             self.player = p
-            try await Task.sleep(nanoseconds: UInt64(duration) * 1_000_000)
-            if activeURL == url {
+            // 旧实现 `UInt64(duration) * 1_000_000` 按【毫秒】睡, 而 duration 是【秒】→
+            // 1s 的语音 1ms 就被 stop(且 duration=0 时立刻停)。改为轮询 isPlaying 等自然播完。
+            let cap = Double(max(1, duration)) + 30
+            var elapsed = 0.0
+            while p.isPlaying && elapsed < cap {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                elapsed += 0.2
+            }
+            if activeURL == url && self.player === p {
                 p.stop()
                 activeURL = nil
                 self.player = nil

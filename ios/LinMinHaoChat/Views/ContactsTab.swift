@@ -253,7 +253,8 @@ struct ContactsTab: View {
             do {
                 friends = try await FriendsAPI.list(token: token)
             } catch {
-                friends = []
+                // 网络抖动/401 续签失败时保留旧好友列表(旧实现 friends=[] 会瞬间清空,
+                // 用户以为好友被删了)
             }
             loadingFriends = false
         }

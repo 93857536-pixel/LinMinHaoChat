@@ -127,9 +127,12 @@ private final class WSDelegate: NSObject, URLSessionWebSocketDelegate {
         PinnedTrust.handleTLSChallenge(challenge, completionHandler)
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: NSError?) {
+    // ⚠️ 签名必须是 (any Error)? —— 写成 NSError? 时系统不认为实现了协议可选方法,
+    //    该方法永远不会被调用 → 断网/超时/握手失败后无人触发重连, status 永远停在 connecting。
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         // 传输级错误(断网/超时)不算服务器主动 close;此处仅当未收到 close 帧时触发
-        if let error = error, error.code != NSURLErrorCancelled {
+        guard let error = error else { return }
+        if (error as NSError).code != NSURLErrorCancelled {
             onClose?(-1)
         }
     }
@@ -163,6 +166,11 @@ final class WebSocketClient {
     private var reconnectWork: Task<Void, Never>?
     private var shouldReconnect = false
     private var pendingUrl: URL?
+    /// 连接稳定性计时:open 后存活 60s 才把退避计数归零(见 handleOpen/startStableWatch)。
+    /// 旧实现 handleOpen 立即清零 → 4001 场景(升级成功又被服务器 4001 关闭)每轮 delay 恒 1s,
+    /// maxReconnectDelay(如 429 时设的 60s)完全失效,形成 1Hz 重连风暴。
+    private var stableWatch: Timer?
+    private var generation = 0
     /// 重连退避上限(秒)。默认 15;上层在 429 限流时调大(如 60),避免重连风暴打爆限流。
     var maxReconnectDelay = 15
 
@@ -179,14 +187,25 @@ final class WebSocketClient {
 
     deinit {
         heartbeat?.invalidate()
+        stableWatch?.invalidate()
         session.invalidateAndCancel()
     }
 
-    /// 连接(wsUrl 通常来自 join 返回的 wsUrl + 短令牌)
+    /// 连接(wsUrl 通常来自 join 返回的 wsUrl + 短令牌)。
+    /// 重连前先取消已排期的重连任务、停掉稳定计时、断开旧 socket —— 否则 4001 场景下
+    /// 「上层 join 拿新令牌 connect()」与「旧 socket 的 1s 重连任务」会双开 socket,旧连接泄漏。
     func connect(url: URL) {
         pendingUrl = url
         shouldReconnect = true
         reconnectAttempt = 0
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        stableWatch?.invalidate()
+        stableWatch = nil
+        if let old = task {
+            task = nil
+            old.cancel(with: .goingAway, reason: nil)
+        }
         open(url: url)
     }
 
@@ -199,8 +218,11 @@ final class WebSocketClient {
     func disconnect() {
         shouldReconnect = false
         reconnectWork?.cancel()
+        reconnectWork = nil
         heartbeat?.invalidate()
         heartbeat = nil
+        stableWatch?.invalidate()
+        stableWatch = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         status = .closed
@@ -215,6 +237,8 @@ final class WebSocketClient {
     }
 
     private func open(url: URL) {
+        generation += 1
+        let gen = generation
         status = .connecting
         // 用 URLRequest 建 WS 任务: 必须禁用 HTTP/3(QUIC), 否则国内直连通道的
         // 自签证书在 QUIC 路径上会被系统直接拒绝(-9802), 不走我们的 pin 回调。
@@ -224,15 +248,25 @@ final class WebSocketClient {
         self.task = task
         task.resume()
         startHeartbeat()
-        receiveLoop(task: task)
+        // 仅当前 generation 的 socket 才递归收帧,避免旧 socket 的残留回调污染新连接
+        receiveLoop(task: task, gen: gen)
     }
 
     private func handleOpen() {
         status = .connected
-        reconnectAttempt = 0
+        // ⚠️ 不在这里立即清零退避计数(旧 bug:4001 死循环下每轮 delay 恒 1s,退避形同虚设)。
+        // 连接稳定存活 60s 后才归零:反复快速断开的场景(令牌失效/限流)保持指数退避。
+        stableWatch?.invalidate()
+        let t = Timer(timeInterval: 60, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.reconnectAttempt = 0
+            self.stableWatch = nil
+        }
+        RunLoop.main.add(t, forMode: .common)
+        stableWatch = t
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) {
+    private func receiveLoop(task: URLSessionWebSocketTask, gen: Int) {
         task.receive { [weak self] result in
             guard let self else { return }
             switch result {
@@ -242,7 +276,7 @@ final class WebSocketClient {
                    let frame = try? JSONDecoder().decode(WsFrame.self, from: data) {
                     self.onFrame?(frame)
                 }
-                if self.task === task { self.receiveLoop(task: task) }
+                if self.task === task && self.generation == gen { self.receiveLoop(task: task, gen: gen) }
             case .failure:
                 // 传输级断开:delegate 的 didCompleteWithError 会触发 handleDisconnect(-1)
                 break
@@ -260,8 +294,13 @@ final class WebSocketClient {
     }
 
     private func handleDisconnect(closeCode: Int) {
+        // didCloseWith 与 didCompleteWithError 可能对同一断连各回调一次 —— 已无 active task 时直接返回,
+        // 杜绝双 reconnectWork。
+        guard task != nil else { return }
         heartbeat?.invalidate()
         heartbeat = nil
+        stableWatch?.invalidate()
+        stableWatch = nil
         task = nil
         // 服务器 4001 = 短令牌失效/过期:通知上层重新 join 拿新令牌(web 同策略)
         if closeCode == 4001 {
@@ -272,11 +311,17 @@ final class WebSocketClient {
             return
         }
         status = .reconnecting
-        let delay = min(maxReconnectDelay, 1 << reconnectAttempt)  // 1s, 2s, 4s ... 上限封顶
+        // 指数退避:1,2,4,8,…秒。⚠️ 必须给移位封顶 —— reconnectAttempt 只增不减(服务端不可达时
+        // 不会 handleOpen 归零),attempt=63 时 1<<63 == Int.min,min() 后 UInt64(delay) 直接 trap。
+        let delay = min(maxReconnectDelay, 1 << min(reconnectAttempt, 5))
         reconnectAttempt += 1
+        let gen = generation
         reconnectWork = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
-            guard !Task.isCancelled, let self, self.shouldReconnect, let url = self.pendingUrl else { return }
+            // 只有发起本次重连的 generation 才继续;期间若上层已 connect(换令牌)或 disconnect,
+            // generation/shouldReconnect 变化则放弃,避免与旧 socket 双开连接。
+            guard let self, !Task.isCancelled, self.generation == gen,
+                  self.shouldReconnect, let url = self.pendingUrl else { return }
             self.open(url: url)
         }
     }

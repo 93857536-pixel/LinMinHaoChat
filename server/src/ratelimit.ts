@@ -61,9 +61,13 @@ setInterval(() => {
 }, 10 * 60 * 1000).unref();
 
 export function clientIp(req: { headers: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string } }): string {
-  // 只信任 nginx 直连场景的 X-Forwarded-For(生产由 nginx 设置);不回退信任任意头
+  // 取 X-Forwarded-For 的【最后一个】值, 而非第一个:
+  //   nginx `$proxy_add_x_forwarded_for` 是「追加」——客户端自带 XFF: 1.2.3.4 时
+  //   头会变成 "1.2.3.4, <真实IP>", 取第一个等于用攻击者可控值绕过全部 IP 限流。
+  //   最后一个值是 nginx 自己追加的真实 peer 地址。
   const xff = req.headers['x-forwarded-for'];
-  if (Array.isArray(xff)) return String(xff[0]).split(',')[0].trim();
-  if (typeof xff === 'string' && xff.length > 0) return xff.split(',')[0].trim();
+  const pick = (s: string) => { const parts = s.split(',').map((p) => p.trim()).filter(Boolean); return parts.length ? parts[parts.length - 1] : ''; };
+  if (Array.isArray(xff)) { const v = pick(xff.join(',')); if (v) return v; }
+  else if (typeof xff === 'string' && xff.length > 0) { const v = pick(xff); if (v) return v; }
   return req.socket?.remoteAddress || 'unknown';
 }

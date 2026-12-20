@@ -10,6 +10,11 @@ struct FindFriendsSheet: View {
     @State private var searching = false
     @State private var searched = false
     @State private var errorText: String?
+    /// 发起聊天的进度提示(等公钥/建房间), **不是错误** —— 旧实现写进 errorText 且 alert 判定
+    /// 是 `errorText.contains("聊天")` → 每次进度刷新(每 3s)弹一次「无法发起聊天」alert。
+    @State private var progressText: String?
+    /// 发起聊天真正的失败原因(仅此时弹 alert)
+    @State private var dmError: String?
     @State private var busyUserId: Int?
 
     var body: some View {
@@ -51,6 +56,13 @@ struct FindFriendsSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(.red)
                     Spacer()
+                }
+                if let p = progressText, !p.isEmpty {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(p).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 6)
                 }
                 if !results.isEmpty {
                     List(results) { u in
@@ -103,12 +115,12 @@ struct FindFriendsSheet: View {
                 }
             }
             .alert("无法发起聊天", isPresented: Binding(
-                get: { errorText != nil && (errorText?.contains("聊天") ?? false) },
-                set: { if !$0 { errorText = nil } }
+                get: { dmError != nil },
+                set: { if !$0 { dmError = nil } }
             )) {
                 Button("好", role: .cancel) {}
             } message: {
-                Text(errorText ?? "")
+                Text(dmError ?? "")
             }
         }
     }
@@ -154,24 +166,26 @@ struct FindFriendsSheet: View {
     /// 一键发起私聊:统一走 DMService(已有私聊复用 / 缺公钥自动等 2 分钟),成功后直接进聊天页
     private func startDM(_ u: FriendsAPI.SearchUser) async {
         guard appState.isLoggedIn, let token = appState.authToken else {
-            errorText = "聊天:请先登录"
+            dmError = "请先登录"
             return
         }
         busyUserId = u.userId
-        defer { busyUserId = nil }
+        progressText = nil
+        defer { busyUserId = nil; progressText = nil }
         do {
             let room = try await DMService.ensureDM(
                 userId: u.userId,
                 displayName: u.displayName,
                 token: token
             ) { msg in
-                errorText = "聊天:\(msg)"
+                // 进度(等对方公钥等)走行内提示, 不弹 alert
+                progressText = msg
             }
-            errorText = nil
+            dmError = nil
             dismiss()
             appState.openChat(roomId: room.id)
         } catch {
-            errorText = "聊天:\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            dmError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 }
