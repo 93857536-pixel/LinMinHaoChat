@@ -22,6 +22,9 @@ attachmentsRouter.post('/', (req, res) => {
   const ip = clientIp(req);
   const r = rateLimit(`att:up:${ip}`, 20, 3600_000);
   if (!r.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: r.retryAfterSec });
+  // 用户维度限流: 旧实现只按 IP → 换代理/多设备即绕过, 可无界占用 10MB/次 磁盘
+  const ru = rateLimit(`att:up:u${req.user!.id}`, 100, 3600_000);
+  if (!ru.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: ru.retryAfterSec });
 
   const roomId = String(req.query.roomId || '');
   if (!roomId) return res.status(400).json({ error: 'bad_room' });
@@ -71,6 +74,9 @@ attachmentsRouter.post('/', (req, res) => {
 attachmentsRouter.get('/:id', (req, res) => {
   const attId = String(req.params.id);
   if (!/^a_[A-Za-z0-9_-]+$/.test(attId)) return res.status(400).json({ error: 'bad_id' });
+  // 下载限流: 旧实现完全没有 → 可重复拉 10MB 文件做带宽放大
+  const rl = rateLimit(`att:down:u${req.user!.id}`, 300, 60_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
   const row = db.prepare(
     'SELECT a.cipher_path, a.room_id FROM attachments a WHERE a.att_id=?'
   ).get(attId) as { cipher_path: string; room_id: string } | undefined;

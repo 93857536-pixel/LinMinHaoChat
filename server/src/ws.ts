@@ -26,6 +26,7 @@ interface Conn {
   ip: string;
   lastSeen: number;
   lastTypingAt?: number; // typing 帧防抖:每连接 1.5s 最多广播一次
+  tokenHash?: string;    // 连接凭据指纹, 用于同令牌并发上限
 }
 
 const conns = new Map<WebSocket, Conn>();
@@ -91,6 +92,17 @@ export function startWs(server: Server) {
 
     if (!conn) {
       ws.close(4001, 'unauthorized');
+      return;
+    }
+    // 同一凭据并发上限: 旧实现无限 → 一个令牌(被盗/泄露)就能开无数条连接, 放大内存与广播
+    // 账号 8 条(多端/重连留余量), 临时短令牌 4 条(单房间短会话)
+    conn.tokenHash = hashToken(token);
+    const cap = conn.kind === 'temp' ? 4 : 8;
+    let sameToken = 0;
+    for (const c of conns.values()) if (c.tokenHash === conn.tokenHash) sameToken++;
+    if (sameToken >= cap) {
+      logger.warn('ws_token_concurrency_limit', { kind: conn.kind, cap });
+      ws.close(4029, 'too_many_connections');
       return;
     }
     conns.set(ws, conn);

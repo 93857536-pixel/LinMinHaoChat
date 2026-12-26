@@ -17,6 +17,16 @@ import { getOnlineCount } from '../ws.js';
  */
 export const adminRouter = Router();
 
+/** 数据盘可用空间(MB)。statfs 在部分平台/旧 Node 不可用 → 回退 null 而不是拿内存冒充磁盘。 */
+function diskFreeMB(): number | null {
+  try {
+    const st = fs.statfsSync(config.dataRoot);
+    return Math.round((Number(st.bavail) * Number(st.bsize)) / 1024 / 1024);
+  } catch {
+    return null;
+  }
+}
+
 /** 管理员登录 */
 adminRouter.post('/login', async (req, res) => {
   const ip = clientIp(req);
@@ -66,7 +76,8 @@ adminRouter.get('/stats', (_req, res) => {
     memUsedMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
     cpuLoad: os.loadavg()[0],
     disk: store.diskUsageBytes(),
-    diskFreeMB: Math.round(os.freemem() / 1024 / 1024),
+    // 旧实现用 os.freemem()(内存余量)冒充磁盘余量 → 磁盘写满前运维面板仍显示"充足"
+    diskFreeMB: diskFreeMB(),
     dbOk: health(),
     version: '1.0.0',
   };
