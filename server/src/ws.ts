@@ -44,8 +44,20 @@ function connIp(req: { headers: Record<string, string | string[] | undefined>; s
   return req.socket?.remoteAddress || 'unknown';
 }
 
+/** 模块级 wss 引用: 供优雅退出时主动断开所有 WS 连接 */
+let activeWss: WebSocketServer | null = null;
+
+/** 优雅退出: 主动关闭全部 WS(否则 server.close 因常驻 upgrade 连接永不回调 → 5s 后 exit(1)) */
+export function closeAllWs(): void {
+  if (!activeWss) return;
+  for (const ws of activeWss.clients) {
+    try { ws.close(1001, 'server_shutdown'); } catch { /* ignore */ }
+  }
+}
+
 export function startWs(server: Server) {
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: config.wsMaxPayloadBytes });
+  activeWss = wss;
 
   wss.on('connection', async (ws, req) => {
     const url = new URL(req.url || '/', 'http://localhost');

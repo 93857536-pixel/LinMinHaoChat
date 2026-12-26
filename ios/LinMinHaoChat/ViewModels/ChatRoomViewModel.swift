@@ -13,6 +13,8 @@ final class ChatRoomViewModel: ObservableObject {
     @Published var onlineCount: Int?
     @Published var statusText = "连接中…"
     @Published var isReady = false
+    /// 房间初始化(拉密钥/历史)是否失败: 区分「加载中」与「加载失败」, 失败态才显示重试入口
+    @Published var loadFailed = false
     @Published var errorMessage: String?
     /// 对方正在输入(4 秒内无后续 typing 帧自动复位)
     @Published var peerTyping = false
@@ -64,8 +66,10 @@ final class ChatRoomViewModel: ObservableObject {
     // MARK: - 房间初始化
     private func openRoom() async {
         statusText = "加载房间…"
+        loadFailed = false
         guard let myKeys = try? IdentityStore.load() else {
             errorMessage = "本机身份密钥缺失,请重新登录"
+            loadFailed = true
             return
         }
         do {
@@ -80,6 +84,7 @@ final class ChatRoomViewModel: ObservableObject {
             }
             guard let sessionKey = key else {
                 errorMessage = "无法解包会话密钥:你不是本房间成员"
+                loadFailed = true
                 return
             }
             keyCache = sessionKey
@@ -91,6 +96,7 @@ final class ChatRoomViewModel: ObservableObject {
             connectWs()
         } catch {
             errorMessage = "加载失败:\(error.localizedDescription)"
+            loadFailed = true
         }
     }
 
@@ -187,6 +193,10 @@ final class ChatRoomViewModel: ObservableObject {
             id: m.id, seq: m.seq, label: label, mine: mine,
             text: displayText,
             ts: m.ts, kind: m.kind, att: att,
+            // 历史消息带我自己的已读态只来自「收到对方 read 帧」的实时路径;重进聊天后
+            // 自己的全部历史消息 isRead=false 显示成空心圆「未读」, 与刚发出的实心对勾不一致。
+            // 自己发的历史消息一律视为已送达/已读(服务端并不下发逐条已读位)。
+            isRead: mine,
             quoteText: body.quote,
             coin: coin
         )

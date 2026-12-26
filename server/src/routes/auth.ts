@@ -12,6 +12,13 @@ export const authRouter = Router();
 
 const SESSION_TTL_MS = 30 * 24 * 3600 * 1000; // 30 天
 
+/** deviceId 清洗: 与 keys.ts/chat.ts 一致(只留 A-Za-z0-9_-)。
+ *  ⚠️ 不清洗时客户端可传 'temp:<room>:<anon>' 写进 sessions.device → ws.ts 的
+ *  `startsWith('temp:')` 会把它当临时 WS 令牌, 拿到 30 天有效的「免 join」房间连接。 */
+function sanitizeDeviceId(v: unknown): string {
+  return String(v || 'default').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'default';
+}
+
 function hashTarget(target: string): string {
   return crypto.createHash('sha256').update(target).digest('hex');
 }
@@ -55,7 +62,7 @@ authRouter.post('/register', async (req, res) => {
 
   // 可选公钥(注册时一并上传;也可稍后 /api/keys)
   const pub = ed25519Pub && ecdhPub
-    ? { ed25519Pub: String(ed25519Pub), ecdhPub: String(ecdhPub), deviceId: String(deviceId || 'default') }
+    ? { ed25519Pub: String(ed25519Pub), ecdhPub: String(ecdhPub), deviceId: sanitizeDeviceId(deviceId) }
     : null;
 
   const ip = clientIp(req);
@@ -121,7 +128,7 @@ authRouter.post('/register', async (req, res) => {
   const sessionId = randomToken(24);
   const tokenHash = crypto.createHash('sha256').update(sessionId).digest('hex');
   db.prepare('INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, device) VALUES (?,?,?,?,?,?)')
-    .run(sessionId, user.id, tokenHash, now, now + SESSION_TTL_MS, String(deviceId || 'default'));
+    .run(sessionId, user.id, tokenHash, now, now + SESSION_TTL_MS, sanitizeDeviceId(deviceId));
 
   const jwt = await signUserJwt(user.id, pub?.deviceId || 'default');
   const u = db.prepare('SELECT handle, nickname, phone_masked, email_masked FROM users WHERE id=?').get(user.id) as { handle: string; nickname: string | null; phone_masked: string | null; email_masked: string | null } | undefined;
@@ -163,15 +170,15 @@ authRouter.post('/login', async (req, res) => {
     db.prepare(
       `INSERT INTO user_keys (user_id, device_id, ed25519_pub, ecdh_pub, created_at) VALUES (?,?,?,?,?)
        ON CONFLICT(user_id, device_id) DO UPDATE SET ed25519_pub=excluded.ed25519_pub, ecdh_pub=excluded.ecdh_pub`
-    ).run(user.id, String(deviceId || 'default'), String(ed25519Pub), String(ecdhPub), Date.now());
+    ).run(user.id, sanitizeDeviceId(deviceId), String(ed25519Pub), String(ecdhPub), Date.now());
   }
 
   const sessionId = randomToken(24);
   const tokenHash = crypto.createHash('sha256').update(sessionId).digest('hex');
   db.prepare('INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, device) VALUES (?,?,?,?,?,?)')
-    .run(sessionId, user.id, tokenHash, Date.now(), Date.now() + SESSION_TTL_MS, String(deviceId || 'default'));
+    .run(sessionId, user.id, tokenHash, Date.now(), Date.now() + SESSION_TTL_MS, sanitizeDeviceId(deviceId));
 
-  const jwt = await signUserJwt(user.id, String(deviceId || 'default'));
+  const jwt = await signUserJwt(user.id, sanitizeDeviceId(deviceId));
   const u = db.prepare('SELECT handle, nickname, phone_masked, email_masked FROM users WHERE id=?').get(user.id) as { handle: string; nickname: string | null; phone_masked: string | null; email_masked: string | null } | undefined;
   res.json({ ok: true, token: jwt, sessionId, user: { id: user.id, handle: u?.handle, nickname: u?.nickname ?? u?.handle, phoneMasked: u?.phone_masked ?? null, emailMasked: u?.email_masked ?? null } });
 });
@@ -335,6 +342,10 @@ authRouter.post('/bind', authRequired, async (req, res) => {
   // unbind:不允许解绑最后一个凭据
   if (type === 'sms' && !currentUser.email_hash) return res.status(400).json({ error: 'last_credential' });
   if (type === 'email' && !currentUser.phone_hash) return res.status(400).json({ error: 'last_credential' });
+  // 解绑需验证目标凭据归属: 旧实现只做了 ^\d{6}$ 正则(上 304 行)但从不 verifyCode,
+  // 接口文档写明「需验证码」→ 补上, 与 bind 同一校验口径
+  const uv = verifyCode(norm, type, codeStr);
+  if (!uv.ok) return res.status(401).json({ error: uv.error === 'invalid_code' ? 'invalid_code' : 'too_many_attempts' });
   db.prepare(`UPDATE users SET ${type === 'sms' ? 'phone_hash=NULL,phone_masked=NULL' : 'email_hash=NULL,email_masked=NULL'} WHERE id=?`).run(currentUser.id);
   logger.info('credential_unbound', { user_id: currentUser.id, type });
   return res.json({ ok: true });

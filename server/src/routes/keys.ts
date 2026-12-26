@@ -51,9 +51,15 @@ keysRouter.post('/import-package', (req, res) => {
   const { pkg } = req.body || {};
   if (!pkg || typeof pkg !== 'string' || pkg.length > 64 * 1024) return res.status(400).json({ error: 'bad_pkg' });
   const dev = String((req.body || {}).deviceId || 'default').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'default';
-  db.prepare('UPDATE user_keys SET export_pkg=? WHERE user_id=? AND device_id=?').run(pkg, req.user!.id, dev);
-  logger.info('import_package_synced', { userId: req.user!.id, device: dev });
-  res.json({ ok: true });
+  // UPSERT: 旧 UPDATE 在 (user,device) 无行时 changes=0 仍回 ok:true → 静默丢包。
+  // 客户端若传了自己的真实 deviceId(注册/登录时已写入 user_keys), 命中既有行; 未命中则建占位行。
+  const ins = db.prepare(
+    `INSERT INTO user_keys (user_id, device_id, ed25519_pub, ecdh_pub, export_pkg, created_at)
+     VALUES (?,?,'', '', ?, ?)
+     ON CONFLICT(user_id, device_id) DO UPDATE SET export_pkg=excluded.export_pkg`
+  ).run(req.user!.id, dev, pkg, Date.now());
+  logger.info('import_package_synced', { userId: req.user!.id, device: dev, matched: ins.changes > 0 });
+  res.json({ ok: true, matched: ins.changes > 0 });
 });
 
 /** 拉取我的加密导出包 */

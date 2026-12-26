@@ -392,7 +392,19 @@ struct CoinsView: View {
             .buttonStyle(.borderedProminent)
             .disabled(cBusy || cAmount.isEmpty)
             if let o = cOrder {
-                Text("订单号:\(o)").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("订单号:\(o)").font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    // 订单号是 12 位大写码, 旧实现既不可选中也没复制按钮 → 用户只能手抄发给管理员
+                    Button {
+                        UIPasteboard.general.string = o
+                        msg = ("订单号已复制,付款后发给管理员对账", false)
+                    } label: {
+                        Label("复制订单号", systemImage: "doc.on.doc").font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         }
     }

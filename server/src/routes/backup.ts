@@ -63,7 +63,8 @@ function rmFileDir(userId: number, name: string): void {
 }
 
 function usedBytes(userId: number): number {
-  const row = db.prepare("SELECT COALESCE(SUM(total_size),0) AS s FROM backup_files WHERE user_id=? AND state='complete'").get(userId) as { s: number };
+  // 计入 uploading staging: 旧实现只算 state='complete' → 未 commit 的 staging 可无限占盘绕过 1GB 配额
+  const row = db.prepare("SELECT COALESCE(SUM(total_size),0) AS s FROM backup_files WHERE user_id=? AND state IN ('uploading','complete')").get(userId) as { s: number };
   return row.s;
 }
 
@@ -104,6 +105,10 @@ backupRouter.post('/manifest', (req, res) => {
   const actions: { name: string; action: 'skip' | 'upload' }[] = [];
   const prepared: { name: string; category: string; sha256: string; totalSize: number; chunkCount: number; chunkSize: number }[] = [];
 
+  // 分块上限与 express.json 的 body 上限对齐: manifest 允许 8MiB raw, 但 8MiB base64 = 10.67MiB
+  // > 默认 10MiB 的 JSON 上限 → 客户端按 8MiB 上传必被 413。改为「raw 上限 = body 上限 * 3/4 - 余量」。
+  const maxChunkSize = Math.max(65_536, Math.floor((config.maxBackupChunkBytes * 3) / 4) - 4096);
+
   // 先解析校验全部条目(任一非法 → 整体 400,不落库)
   for (const raw of files) {
     const f = raw as Record<string, unknown>;
@@ -115,9 +120,9 @@ backupRouter.post('/manifest', (req, res) => {
     const chunkSize = Number(f.chunkSize);
     if (!isValidName(name) || !HEX64.test(sha256) || !Number.isInteger(totalSize) || totalSize <= 0
       || !Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > 100_000
-      || !Number.isInteger(chunkSize) || chunkSize < 65_536 || chunkSize > 8 * 1024 * 1024
+      || !Number.isInteger(chunkSize) || chunkSize < 65_536 || chunkSize > maxChunkSize
       || chunkCount * chunkSize < totalSize) {
-      return res.status(400).json({ error: 'bad_file_entry', name: name.slice(0, 100) });
+      return res.status(400).json({ error: 'bad_file_entry', name: name.slice(0, 100), maxChunkSize });
     }
     prepared.push({ name, category, sha256, totalSize, chunkCount, chunkSize });
   }

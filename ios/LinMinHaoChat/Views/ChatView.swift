@@ -162,12 +162,25 @@ struct ChatView: View {
             
             // 消息列表
             if viewModel.messages.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: "lock.shield.fill").font(.system(size: 44)).foregroundStyle(Color.accentColor)
-                    Text("端到端加密会话已建立").font(.headline)
-                    Text("只有成员能读取消息内容").font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 20)
+                // 房间初始化失败(密钥解包/拉历史异常): 旧实现无论成败都显示「端到端加密会话已建立」空态,
+                // statusText 停在「加载房间…」也没有重试入口 → 用户只能退出重进。
+                if viewModel.loadFailed {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 40)).foregroundStyle(.orange)
+                        Text("房间加载失败").font(.headline)
+                        Text(viewModel.statusText).font(.caption).foregroundStyle(.secondary)
+                        Button("重试") { Task { await viewModel.start() } }
+                            .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 40)
+                } else {
+                    VStack(spacing: 14) {
+                        Image(systemName: "lock.shield.fill").font(.system(size: 44)).foregroundStyle(Color.accentColor)
+                        Text("端到端加密会话已建立").font(.headline)
+                        Text("只有成员能读取消息内容").font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 20)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 40)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 40)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -948,10 +961,22 @@ struct ChatView: View {
     private var starredSheet: some View {
         NavigationView {
             List {
-                if starredMsgIds.isEmpty {
+                // 旧实现只有 starredMsgIds.isEmpty 分支 → 有收藏时 List 里什么都不渲染, 点开一片空白。
+                // 直接用本地已解密消息按 starredMsgIds 过滤渲染(StarredListView 只有密文, 拿不到明文)。
+                let starredMsgs = viewModel.messages.filter { starredMsgIds.contains($0.id) }
+                if starredMsgs.isEmpty {
                     Text("暂无收藏消息")
                         .foregroundStyle(.secondary)
                         .font(.callout)
+                } else {
+                    ForEach(starredMsgs) { msg in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(msg.label).font(.caption2).foregroundStyle(.secondary)
+                            Text(msg.text).font(.body).lineLimit(3)
+                            Text(TimeUtil.formatTime(msg.ts)).font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
             }
             .navigationTitle("收藏消息")

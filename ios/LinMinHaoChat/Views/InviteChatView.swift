@@ -11,6 +11,7 @@ struct InviteChatView: View {
     @State private var codeInput = ""
     @State private var inputText = ""
     @FocusState private var inputFocused: Bool
+    @Environment(\.dismiss) private var dismiss
 
     init(inviteId: String, sessionKeyB64url: String? = nil, accountMode: Bool = false) {
         self.inviteId = inviteId
@@ -169,7 +170,9 @@ struct InviteChatView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 50)).foregroundStyle(.red)
             Text(msg).font(.headline).multilineTextAlignment(.center).padding(.horizontal)
-            Button("返回") { viewModel.errorMessage = nil; viewModel.status = .loading }
+            // 旧实现把 status 改回 .loading 但没人再调 start()/.task 只跑一次 → 永久「正在验证邀请…」。
+            // 出错页的「返回」就是退出这个全屏邀请页。
+            Button("返回") { dismiss() }
                 .buttonStyle(.bordered)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

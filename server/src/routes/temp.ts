@@ -192,10 +192,12 @@ tempRouter.get('/rooms/:id/messages', (req, res) => {
   } else {
     rows = db.prepare('SELECT * FROM messages WHERE room_id=? AND seq>? ORDER BY seq ASC LIMIT ?').all(roomId, after, limit) as MsgRow[];
   }
-  const out = rows.map((m) => ({
-    id: m.id, seq: m.seq, anonId: m.sender_anon, ts: m.ts, iv: m.iv, aad: m.aad, meta: m.meta_enc,
-    cipher: store.readCipher(m.cipher_path).toString('utf8'),
-  }));
+  const out = rows.map((m) => {
+    let cipher = '';
+    try { cipher = store.readCipher(m.cipher_path).toString('utf8'); }
+    catch (e) { logger.error('temp_cipher_read_failed', { path: m.cipher_path, message: (e as Error).message }); }
+    return { id: m.id, seq: m.seq, anonId: m.sender_anon, ts: m.ts, iv: m.iv, aad: m.aad, meta: m.meta_enc, cipher };
+  });
   res.json({ ok: true, messages: out, hasMore: rows.length === limit });
 });
 

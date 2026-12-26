@@ -274,6 +274,13 @@ coinsRouter.post('/transfers/:id/claim', (req, res) => {
   if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
 
   const now = Date.now();
+  // 过期判定移出事务(与红包 claim 同一坑): 在事务内调 expireTransferIfDue 后 throw →
+  // 整个事务回滚, 退款也一起撤销。
+  const preT = db.prepare('SELECT id,status,expires_at,amount,from_user,to_user FROM coin_transfers WHERE id=?').get(id) as
+    | { id: number; status: string; expires_at: number; amount: number; from_user: number; to_user: number } | undefined;
+  if (preT && preT.status === 'pending' && preT.expires_at < now) {
+    expireTransferIfDue(preT);
+  }
   try {
     const result = db.transaction(() => {
       const r = db.prepare('SELECT * FROM coin_transfers WHERE id=?').get(id) as
@@ -285,11 +292,8 @@ coinsRouter.post('/transfers/:id/claim', (req, res) => {
       if (!r) throw Object.assign(new Error('not_found'), { status: 404 });
       if (r.to_user !== me) throw Object.assign(new Error('forbidden'), { status: 403 });
       if (r.status === 'pending' && r.expires_at < now) {
-        const u = expireTransferIfDue({
-          id: r.id, status: r.status, expires_at: r.expires_at,
-          amount: r.amount, from_user: r.from_user, to_user: me,
-        });
-        if (u === 'expired') throw Object.assign(new Error('expired'), { status: 409 });
+        // 竞态(事务外已处理过) → 只回 409, 不能再在事务内 expire(会被 throw 回滚)
+        throw Object.assign(new Error('expired'), { status: 409 });
       }
       if (r.status !== 'pending') throw Object.assign(new Error('already_claimed'), { status: 409 });
       const flip = db.prepare("UPDATE coin_transfers SET status='claimed', claimed_at=? WHERE id=? AND status='pending'")

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { buildApp } from './app.js';
-import { startWs } from './ws.js';
+import { startWs, closeAllWs } from './ws.js';
 import { startCoinSweep } from './coins-sweep.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
@@ -33,11 +33,13 @@ server.listen(config.port, config.bindHost, () => {
 // 优雅退出
 function shutdown(sig: string) {
   logger.info('shutdown', { sig });
+  // 先断开常驻 WS 连接, 否则 server.close 等不到(upgrade 连接不主动断)
+  closeAllWs();
   server.close(() => {
-    db.close();
+    try { db.close(); } catch { /* ignore */ }
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), 5000).unref();
+  setTimeout(() => { try { db.close(); } catch { /* ignore */ } process.exit(1); }, 5000).unref();
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));

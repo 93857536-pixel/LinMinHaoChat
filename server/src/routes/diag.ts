@@ -26,6 +26,52 @@ const router = express.Router();
 
 const MAX_LOG_BYTES = 96 * 1024;
 const MAX_META_VALUE = 120;
+/** 当日 diag-logs 目录磁盘预算(匿名上传硬上限, 防止填盘 DoS) */
+const MAX_DAY_BYTES = 100 * 1024 * 1024;
+/** 保留 N 天旧日志(与 logger 14 天策略一致) */
+const RETENTION_DAYS = 14;
+let lastCleanupAt = 0;
+
+/** 递归求目录总字节 */
+function dirBytes(dir: string): number {
+  let total = 0;
+  let entries: fs.Dirent[] = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) total += dirBytes(p);
+    else { try { total += fs.statSync(p).size; } catch { /* ignore */ } }
+  }
+  return total;
+}
+
+/** 清理 RETENTION_DAYS 之前按天归档的老日志目录(节流: 每小时最多跑一次) */
+function cleanupOld(base: string): void {
+  const now = Date.now();
+  if (now - lastCleanupAt < 3_600_000) return;
+  lastCleanupAt = now;
+  let years: string[] = [];
+  try { years = fs.readdirSync(base); } catch { return; }
+  for (const y of years) {
+    const yDir = path.join(base, y);
+    let months: string[] = [];
+    try { months = fs.readdirSync(yDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { continue; }
+    for (const m of months) {
+      const mDir = path.join(yDir, m);
+      let days: string[] = [];
+      try { days = fs.readdirSync(mDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { continue; }
+      for (const d of days) {
+        try {
+          const dir = path.join(mDir, d);
+          if (now - fs.statSync(dir).mtimeMs > RETENTION_DAYS * 86_400_000) {
+            fs.rmSync(dir, { recursive: true, force: true });
+            logger.info('diag_log_pruned', { dir });
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
+}
 
 /** 生成并确保 <base>/YYYY/MM/DD 存在(与 messages/attachments 归档同构) */
 function dayDir(base: string): string {
@@ -67,6 +113,13 @@ router.post('/upload', (req, res) => {
     locale: safeStr(rawMeta.locale, 40),
   };
   const dir = dayDir(path.join(config.dataRoot, 'diag-logs'));
+  const baseDir = path.join(config.dataRoot, 'diag-logs');
+  // 当日磁盘预算 + 旧日志清理: 旧实现无总量上限也无清理任务 → 匿名 96KB/请求 可无界填盘
+  cleanupOld(baseDir);
+  const dayBase = dirBytes(dir);
+  if (dayBase + bytes > MAX_DAY_BYTES) {
+    return res.status(507).json({ error: 'day_budget_exhausted' });
+  }
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const filename = `${ts}_${crypto.randomBytes(4).toString('hex')}.log`;
   const file = path.join(dir, filename);

@@ -14,6 +14,7 @@ struct MemberManageView: View {
     @State private var showRenameSheet = false
     @State private var newGroupName = ""
     @State private var isRenaming = false
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
@@ -79,16 +80,33 @@ struct MemberManageView: View {
                             Label("添加", systemImage: "person.badge.plus")
                         }
                     }
-                    ToolbarItem(placement: .destructiveAction) {
-                        Button("退出群聊") {
-                            Task { await viewModel.leaveRoom(roomId: roomId, token: sessionToken) }
+                }
+                // 退出群聊对所有成员展示(旧实现整段被 isCreator 包住 → 普通成员根本没有退出入口)
+                ToolbarItem(placement: .destructiveAction) {
+                    Button("退出群聊") {
+                        if viewModel.isCreator {
+                            // 群主不能直接退(服务端 400 creator_cannot_leave), 旧实现只 print → 点了没反应
+                            errorMessage = "群主不能退出群聊(需先转让群主或解散群聊)"
+                            return
+                        }
+                        Task {
+                            // 成功后 dismiss + 刷新聊天列表(旧实现成功后页面仍停在已退出的房间)
+                            let err = await viewModel.leaveRoom(roomId: roomId, token: sessionToken)
+                            if let err { errorMessage = err } else {
+                                AppState.shared.chatListVersion += 1
+                                dismiss()
+                            }
                         }
                     }
                 }
             }
             .sheet(isPresented: $showAddSheet) {
                 AddMemberSheet(searchQuery: $searchQuery) { userId in
-                    Task { await viewModel.addMember(roomId: roomId, userId: userId, token: sessionToken) }
+                    Task {
+                        if let err = await viewModel.addMember(roomId: roomId, userId: userId, token: sessionToken) {
+                            errorMessage = err
+                        }
+                    }
                 }
             }
             .sheet(isPresented: $showRenameSheet) {
@@ -108,7 +126,8 @@ struct MemberManageView: View {
                 }
             }
             .task { await viewModel.loadMembers(roomId: roomId, token: sessionToken) }
-            .alert("错误", isPresented: .constant(errorMessage != nil)) {
+            // 旧写法 .constant(errorMessage != nil) 无法被系统手势复位
+            .alert("错误", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确定") { errorMessage = nil }
             } message: {
                 Text(errorMessage ?? "")
@@ -143,7 +162,11 @@ struct MemberManageView: View {
             Spacer()
             if viewModel.isCreator && !member.isCreator {
                 Button(role: .destructive) {
-                    Task { await viewModel.removeMember(roomId: roomId, userId: member.userId, token: sessionToken) }
+                    Task {
+                        if let err = await viewModel.removeMember(roomId: roomId, userId: member.userId, token: sessionToken) {
+                            errorMessage = err
+                        }
+                    }
                 } label: {
                     Image(systemName: "person.badge.minus")
                         .foregroundStyle(.red)
@@ -188,29 +211,37 @@ final class MemberManageViewModel: ObservableObject {
         }
     }
     
-    func addMember(roomId: String, userId: Int, token: String) async {
+    /// 失败返回错误文案(旧实现只 print → 界面无任何反馈)
+    @discardableResult
+    func addMember(roomId: String, userId: Int, token: String) async -> String? {
         do {
             try await ChatAPI.addMember(roomId, userId: userId, token: token)
             await loadMembers(roomId: roomId, token: token)
+            return nil
         } catch {
-            print("[MemberManage] addMember error: \(error)")
+            return "添加成员失败:\(error.localizedDescription)"
         }
     }
     
-    func removeMember(roomId: String, userId: Int, token: String) async {
+    @discardableResult
+    func removeMember(roomId: String, userId: Int, token: String) async -> String? {
         do {
             try await ChatAPI.removeMember(roomId, userId: userId, token: token)
             await loadMembers(roomId: roomId, token: token)
+            return nil
         } catch {
-            print("[MemberManage] removeMember error: \(error)")
+            return "移除成员失败:\(error.localizedDescription)"
         }
     }
     
-    func leaveRoom(roomId: String, token: String) async {
+    /// 成功返回 nil, 失败返回错误文案
+    @discardableResult
+    func leaveRoom(roomId: String, token: String) async -> String? {
         do {
             try await ChatAPI.leaveRoom(roomId, token: token)
+            return nil
         } catch {
-            print("[MemberManage] leaveRoom error: \(error)")
+            return "退出群聊失败:\(error.localizedDescription)"
         }
     }
 
@@ -314,8 +345,22 @@ struct AddMemberSheet: View {
         guard let token = AppState.shared.authToken else { return }
         isLoading = true
         defer { isLoading = false }
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            candidates = try await FriendsAPI.search(searchQuery, token: token)
+            if q.count < 2 {
+                // 服务端 GET /friends/search 对 q.length<2 直接 400 query_too_short → 旧实现开页就打空串
+                // 必失败(catch 只 print) → 列表永远空、「添加成员」功能等于不存在。
+                // 空/过短查询改为展示我的好友列表。
+                let friends = try await FriendsAPI.list(token: token)
+                candidates = friends.map {
+                    FriendsAPI.SearchUser(userId: $0.userId, handle: $0.handle, nickname: $0.nickname,
+                                          hasAvatar: $0.hasAvatar, avatarUpdatedAt: $0.avatarUpdatedAt,
+                                          phoneMasked: $0.phoneMasked, emailMasked: $0.emailMasked,
+                                          isFriend: true)
+                }
+            } else {
+                candidates = try await FriendsAPI.search(q, token: token)
+            }
             searchError = nil
         } catch {
             // 旧实现只 print → 界面显示「暂无其他成员」, 误导成没搜到人

@@ -45,25 +45,25 @@ enum InviteLinkParser {
         let host = url.host() ?? ""
         let path = url.path
 
-        // 从路径提取 invite id: /i/<id> 或 /t/<id> 或 lmhchat://invite/<id>
+        // 从路径提取 invite id: /i/<id> 或 /t/<id> 或 /invite/<id> 或 lmhchat://invite/<id>
         let components = path.split(separator: "/").filter { !$0.isEmpty }
         var inviteId: String?
-        var accountMode = false
+        // account=1 的判定对所有形态生效(旧实现只写在 /i|/t 分支里)
+        let accountMode = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .contains(where: { $0.name == "account" && $0.value == "1" }) ?? false
         if let first = components.first {
-            if first == "i" || first == "t", components.count >= 2 {
+            if first == "i" || first == "t" || first == "invite", components.count >= 2 {
                 inviteId = String(components[1])
-                // query 里可能有 account=1
-                if let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
-                    if q.first(where: { $0.name == "account" && $0.value == "1" }) != nil {
-                        accountMode = true
-                    }
-                }
-            } else if host == "lmhchat" {
-                // lmhchat://invite/<id>
-                if first == "invite", components.count >= 2 {
-                    inviteId = String(components[1])
-                }
             }
+        }
+        // lmhchat://invite/<id> 的 url.host == "invite"、path == "/<id>"。
+        // 旧实现只判 `host == "lmhchat"` → 该分支永远不命中, 微信等外部渠道的自定义 scheme 深链点了没反应。
+        if inviteId == nil, host == "invite", let first = components.first {
+            inviteId = String(first)
+        }
+        // 兼容旧写法 lmhchat://lmhchat/invite/<id>
+        if inviteId == nil, host == "lmhchat", let first = components.first, first == "invite", components.count >= 2 {
+            inviteId = String(components[1])
         }
         guard let id = inviteId, !id.isEmpty else { return nil }
 

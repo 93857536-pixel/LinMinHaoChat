@@ -134,7 +134,9 @@ inviteRouter.post('/:id/join', async (req, res) => {
       const enc = new TextEncoder();
       const { payload } = await jwtVerify(token, enc.encode(config.jwtSecret));
       if (payload.role === 'user') {
-        skippedCodeCheck = true;
+        // 封禁用户不跳码: 旧实现只判 role, banned 账号可免码进房(身份虽降级游客, 但免码本身绕过)
+        const b = db.prepare('SELECT banned FROM users WHERE id=?').get(Number(payload.sub)) as { banned: number } | undefined;
+        if (!b?.banned) skippedCodeCheck = true;
       }
     } catch { /* 无效token则继续走验证码流程 */ }
   }

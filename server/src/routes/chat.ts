@@ -22,6 +22,17 @@ interface MsgRow {
   sender_anon: string | null; cipher_path: string; iv: string; aad: string; meta_enc: string | null; ts: number;
 }
 
+/** 读单条密文容错: 任意一条 .enc 文件缺失(磁盘故障/误删)不应让整页历史 500。
+ *  缺失时返回空串, 由客户端跳过该条;日志留痕便于定位。 */
+function readCipherSafe(cipherPath: string): string {
+  try {
+    return store.readCipher(cipherPath).toString('utf8');
+  } catch (e) {
+    logger.error('cipher_read_failed', { path: cipherPath, message: (e as Error).message });
+    return '';
+  }
+}
+
 function isMember(roomId: string, userId: number): boolean {
   return !!db.prepare('SELECT 1 FROM room_members WHERE room_id=? AND user_id=?').get(roomId, userId);
 }
@@ -266,7 +277,7 @@ chatRouter.get('/rooms/:id/messages', (req, res) => {
   const out = rows.map((m) => ({
     id: m.id, seq: m.seq, senderId: m.sender_user_id, ts: m.ts, iv: m.iv, aad: m.aad,
     kind: m.kind, meta: m.meta_enc,
-    cipher: store.readCipher(m.cipher_path).toString('utf8'),
+    cipher: readCipherSafe(m.cipher_path),
   }));
   res.json({ ok: true, messages: out, hasMore: rows.length === limit });
 });
@@ -294,6 +305,9 @@ chatRouter.get('/rooms/:id/online', (req, res) => {
 chatRouter.post('/rooms/:id/forward', (req, res) => {
   const targetRoomId = String(req.params.id);
   if (!isMember(targetRoomId, req.user!.id)) return res.status(404).json({ error: 'not_found' });
+  // 旧实现 forward 无限流: 可绕过 POST /messages 的 60/min, 无限写消息/占磁盘(刷屏 DoS)
+  const frl = rateLimit(`chat:msg:${req.user!.id}`, 60, 60_000);
+  if (!frl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: frl.retryAfterSec });
   const { sourceMsgId, srcRoomId, cipher, iv, kind, meta, ts: clientTs } = req.body || {};
   
   // 校验源消息存在且可访问
