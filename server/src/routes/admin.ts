@@ -109,6 +109,26 @@ adminRouter.post('/users/:id/ban', (req, res) => {
   res.json({ ok: true });
 });
 
+/** 举报列表(用户举报, 管理员台查看) */
+adminRouter.get('/reports', (req, res) => {
+  const status = String(req.query.status || 'open');
+  const rows = db.prepare(
+    `SELECT r.id, r.reporter_id, r.target_type, r.target_id, r.reason, r.created_at, r.status,
+            u.handle AS target_handle, u.nickname AS target_nickname
+     FROM user_reports r LEFT JOIN users u ON r.target_type='user' AND u.id = CAST(r.target_id AS INTEGER)
+     WHERE r.status=? ORDER BY r.created_at DESC LIMIT 200`
+  ).all(status);
+  res.json({ ok: true, reports: rows });
+});
+
+adminRouter.post('/reports/:id/resolve', (req, res) => {
+  const id = String(req.params.id);
+  const st = req.body?.status === 'dismissed' ? 'dismissed' : 'resolved';
+  db.prepare('UPDATE user_reports SET status=? WHERE id=?').run(st, id);
+  audit('report_resolve', `id=${id} status=${st}`);
+  res.json({ ok: true });
+});
+
 /** 删除账号 + 其独占(变空)房间的密文。
  *  顺序: 事务内完成全部 DB 删除并【先】收集需删的文件路径; commit 成功【后】再删文件,
  *  杜绝旧实现"文件先删、DB 因 FK 回滚"造成的全站密文不可恢复丢失。

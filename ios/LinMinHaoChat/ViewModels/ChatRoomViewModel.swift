@@ -20,6 +20,9 @@ final class ChatRoomViewModel: ObservableObject {
     @Published var peerTyping = false
     /// 林币卡片终态缓存(key: "t<transferId>" / "r<redpackId>")
     @Published var coinStates: [String: CoinCardState] = [:]
+    /// 群公告(加密文本)与更新时间
+    @Published var announcementEnc: String?
+    @Published var announcementAt: Int64?
 
     let roomId: String
     private var token: String        // 账号 JWT(4001 后可被静默续签刷新,故为 var)
@@ -89,7 +92,13 @@ final class ChatRoomViewModel: ObservableObject {
             }
             keyCache = sessionKey
 
-            // 2. 拉取历史消息
+            // 2. 房间元数据(公告等)
+            if let meta = try? await ChatAPI.room(roomId, token: token).room {
+                announcementEnc = meta.announcementEnc
+                announcementAt = meta.announcementAt
+            }
+
+            // 3. 拉取历史消息
             await loadHistory()
 
             // 3. 连接 WebSocket(账号 JWT)
@@ -166,14 +175,21 @@ final class ChatRoomViewModel: ObservableObject {
     }
 
     private func decrypt(_ m: ChatMsg, sessionKey: SymmetricKey) -> DecryptedMsg? {
+        let mine = m.senderId == AppState.shared.userId
+        let label = mine ? "我" : (m.senderId.map { "账号\($0)" } ?? "未知")
+        // 已撤回: 密文已被服务端删除, 直接构造占位气泡
+        if m.recalled == true {
+            var r = DecryptedMsg(id: m.id, seq: m.seq, label: label, mine: mine,
+                                 text: "", ts: m.ts, kind: "msg", att: nil)
+            r.isRecalled = true
+            r.reactions = m.reactions ?? []
+            return r
+        }
         let payload = MessageCrypto.EncryptedPayload(iv: m.iv, ct: m.cipher)
         guard let raw = try? MessageCrypto.decryptMessage(sessionKey: sessionKey, payload: payload, roomId: roomId, seq: m.seq, ts: m.ts) else {
             return nil
         }
         let body = MessageCrypto.decodeMessageBody(raw: raw)
-
-        let mine = m.senderId == AppState.shared.userId
-        let label = mine ? "我" : (m.senderId.map { "账号\($0)" } ?? "未知")
 
         var att: DecryptedMsg.AttachmentInfo?
         if let a = body.attachment {
@@ -198,7 +214,9 @@ final class ChatRoomViewModel: ObservableObject {
             // 自己发的历史消息一律视为已送达/已读(服务端并不下发逐条已读位)。
             isRead: mine,
             quoteText: body.quote,
-            coin: coin
+            coin: coin,
+            reactions: m.reactions ?? [],
+            expiresAt: m.expiresAt
         )
     }
 
@@ -274,6 +292,18 @@ final class ChatRoomViewModel: ObservableObject {
             }
         case "subscribed":
             statusText = "已连接 · 端到端加密"
+        case "recall":
+            // 对方撤回了一条消息:只改本地气泡,不再拉取
+            if let mid = frame.msgId { markRecalled(mid) }
+        case "reaction":
+            if let mid = frame.msgId, let uid = frame.userId, let emoji = frame.emoji, let action = frame.action {
+                applyReaction(msgId: mid, userId: uid, emoji: emoji, action: action)
+            }
+        case "announcement":
+            if let enc = frame.announcementEnc {
+                announcementEnc = enc
+                announcementAt = frame.announcementAt
+            }
         case "error":
             if let e = frame.error { statusText = "服务器:\(e)" }
         // MARK: 林币 v2 事件(服务端 notifyUserCoins / broadcastCoinsRoom)
@@ -497,7 +527,7 @@ final class ChatRoomViewModel: ObservableObject {
     /// 返回是否发送成功: 失败时调用方把输入框文字回填(旧实现先清空输入框, 网络失败后
     /// 长文本直接丢失只能重打, 且没有重试入口)。
     @discardableResult
-    func send(_ text: String, quoteMsgId: String? = nil) async -> Bool {
+    func send(_ text: String, quoteMsgId: String? = nil, mentions: [Int] = [], ttlSec: Int = 0) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !sending, let sessionKey = keyCache else { return false }
         sending = true
@@ -516,7 +546,8 @@ final class ChatRoomViewModel: ObservableObject {
                                                            roomId: roomId, seq: targetSeq, ts: ts)
                 do {
                     r = try await ChatAPI.send(roomId, iv: enc.iv, cipher: enc.ct,
-                                               seq: targetSeq, ts: ts, kind: "msg", token: token)
+                                               seq: targetSeq, ts: ts, kind: "msg",
+                                               mentions: mentions, ttlSec: ttlSec, token: token)
                     break
                 } catch let e as ApiError where e.status == 409 {
                     if let expected = e.data?["seq"] as? Int {
@@ -528,14 +559,119 @@ final class ChatRoomViewModel: ObservableObject {
             }
             guard let r else { throw ApiError(status: 409, message: "seq_conflict", data: nil) }
             lastSeq = r.seq
-            messages.append(DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
-                                         text: trimmed, ts: r.ts, kind: "msg",
-                                         quoteId: quoteMsgId, quoteText: quotedText))
+            var row = DecryptedMsg(id: r.id, seq: r.seq, label: "我", mine: true,
+                                   text: trimmed, ts: r.ts, kind: "msg",
+                                   quoteId: quoteMsgId, quoteText: quotedText)
+            if ttlSec > 0 { row.expiresAt = r.ts + Int64(ttlSec) * 1000 }
+            messages.append(row)
             return true
         } catch {
             errorMessage = "发送失败:\(error.localizedDescription)"
             return false
         }
+    }
+
+    // MARK: - 撤回 / 表情回应
+
+    /// 撤回消息(仅本人, 2 分钟内)
+    func recall(_ m: DecryptedMsg) async -> Bool {
+        guard m.mine, !m.isRecalled else { return false }
+        do {
+            try await ChatAPI.recall(roomId, msgId: m.id, token: token)
+            markRecalled(m.id)
+            return true
+        } catch let e as ApiError where e.status == 409 {
+            errorMessage = "超过 2 分钟, 无法撤回"
+            _ = e
+            return false
+        } catch {
+            errorMessage = "撤回失败:\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func markRecalled(_ id: String) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[i].isRecalled = true
+        messages[i].text = ""
+        messages[i].att = nil
+        messages[i].coin = nil
+    }
+
+    /// 表情回应(同 emoji 再点 = 取消)。本地先应用, 服务端广播会再校准一次。
+    func react(_ m: DecryptedMsg, emoji: String) async {
+        guard !m.isRecalled else { return }
+        let me = AppState.shared.userId ?? 0
+        let isSame = m.reactions.contains { $0.emoji == emoji && $0.userIds.contains(me) }
+        applyReaction(msgId: m.id, userId: me, emoji: emoji, action: isSame ? "removed" : "added")
+        do {
+            try await ChatAPI.react(roomId, msgId: m.id, emoji: emoji, token: token)
+        } catch {
+            errorMessage = "表情回应失败:\(error.localizedDescription)"
+            // 回滚: 再应用一次相反动作
+            applyReaction(msgId: m.id, userId: me, emoji: emoji, action: isSame ? "added" : "removed")
+        }
+    }
+
+    private func applyReaction(msgId: String, userId: Int, emoji: String, action: String) {
+        guard let i = messages.firstIndex(where: { $0.id == msgId }) else { return }
+        var list = messages[i].reactions
+        for j in list.indices {
+            if list[j].userIds.contains(userId) {
+                list[j].userIds.removeAll { $0 == userId }
+                list[j].count = list[j].userIds.count
+            }
+        }
+        if action != "removed" {
+            if let k = list.firstIndex(where: { $0.emoji == emoji }) {
+                if !list[k].userIds.contains(userId) { list[k].userIds.append(userId) }
+                list[k].count = list[k].userIds.count
+            } else {
+                list.append(ChatReaction(emoji: emoji, count: 1, userIds: [userId]))
+            }
+        }
+        list.removeAll { $0.count == 0 }
+        messages[i].reactions = list
+    }
+
+    /// 设置群公告(正文用房间密钥加密后再上传; 仅群主)
+    func setAnnouncement(text: String) async -> Bool {
+        guard let key = keyCache else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ts = TimeUtil.nowMs
+        do {
+            let enc = try MessageCrypto.encryptMessage(sessionKey: key, plaintext: trimmed, roomId: roomId, seq: 0, ts: ts)
+            // 打包 ts 供解密时重建 AAD(服务端只存不透明字符串)
+            let packed = "\(ts)|\(enc.iv)|\(enc.ct)"
+            try await ChatAPI.setAnnouncement(roomId, announcementEnc: packed, token: token)
+            announcementEnc = packed
+            announcementAt = ts
+            return true
+        } catch {
+            errorMessage = "发布公告失败:\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// 解密群公告(失败返回 nil: 密钥不对/未发布/格式旧)
+    func decryptedAnnouncement() -> String? {
+        guard let enc = announcementEnc, !enc.isEmpty, let key = keyCache else { return nil }
+        let parts = enc.split(separator: "|", maxSplits: 2).map(String.init)
+        guard parts.count == 3, let ts = Int64(parts[0]) else { return nil }
+        guard let text = try? MessageCrypto.decryptMessage(sessionKey: key,
+              payload: .init(iv: parts[1], ct: parts[2]), roomId: roomId, seq: 0, ts: ts) else { return nil }
+        return text
+    }
+
+    /// 清理本地已过期(阅后即焚)消息: 过期即从列表移除
+    func purgeExpired() {
+        let now = TimeUtil.nowMs
+        let before = messages.count
+        messages.removeAll { m in
+            if let exp = m.expiresAt, exp < now { return true }
+            return false
+        }
+        if messages.count != before { /* 变更即触发视图刷新 */ }
     }
 
     /// 服务端不发 quote 字段; 仅本地产生的消息保留 id→text 映射, 用于回显引用头

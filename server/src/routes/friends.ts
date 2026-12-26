@@ -127,3 +127,52 @@ friendsRouter.delete('/:userId', (req, res) => {
   logger.info('friend_removed', { by: me, target });
   res.json({ ok: true });
 });
+
+/** 我的黑名单 */
+friendsRouter.get('/blocks', (req, res) => {
+  const me = req.user!.id;
+  const rows = db.prepare(
+    `SELECT u.id, u.handle, u.nickname, u.avatar_updated_at AS avatarUpdatedAt, b.created_at
+     FROM user_blocks b JOIN users u ON u.id = b.blocked_id
+     WHERE b.blocker_id=? ORDER BY b.created_at DESC`
+  ).all(me) as { id: number; handle: string | null; nickname: string | null; avatarUpdatedAt: number | null; created_at: number }[];
+  res.json({ ok: true, blocks: rows });
+});
+
+/** 拉黑(幂等) */
+friendsRouter.post('/blocks/:userId', (req, res) => {
+  const me = req.user!.id;
+  const target = Number(req.params.userId);
+  if (!Number.isInteger(target) || target <= 0) return res.status(400).json({ error: 'bad_user' });
+  if (target === me) return res.status(400).json({ error: 'bad_user' });
+  const t = db.prepare('SELECT id FROM users WHERE id=?').get(target);
+  if (!t) return res.status(404).json({ error: 'user_not_found' });
+  db.prepare('INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id, created_at) VALUES (?,?,?)').run(me, target, Date.now());
+  logger.info('user_blocked', { by: me, target });
+  res.json({ ok: true });
+});
+
+/** 取消拉黑(幂等) */
+friendsRouter.delete('/blocks/:userId', (req, res) => {
+  const me = req.user!.id;
+  const target = Number(req.params.userId);
+  if (!Number.isInteger(target) || target <= 0) return res.status(400).json({ error: 'bad_user' });
+  db.prepare('DELETE FROM user_blocks WHERE blocker_id=? AND blocked_id=?').run(me, target);
+  res.json({ ok: true });
+});
+
+/** 举报用户(管理员台可查) */
+friendsRouter.post('/report', (req, res) => {
+  const me = req.user!.id;
+  const target = Number(req.body?.userId);
+  const reason = String(req.body?.reason || '').slice(0, 500);
+  if (!Number.isInteger(target) || target <= 0) return res.status(400).json({ error: 'bad_user' });
+  if (target === me) return res.status(400).json({ error: 'bad_user' });
+  const rl = rateLimit(`report:${me}`, 10, 3_600_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
+  if (!db.prepare('SELECT 1 FROM users WHERE id=?').get(target)) return res.status(404).json({ error: 'user_not_found' });
+  db.prepare('INSERT INTO user_reports (id, reporter_id, target_type, target_id, reason, created_at) VALUES (?,?,?,?,?,?)')
+    .run(newId('rp_'), me, 'user', String(target), reason || null, Date.now());
+  logger.info('user_reported', { by: me, target });
+  res.json({ ok: true });
+});

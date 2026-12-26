@@ -117,6 +117,22 @@ struct ChatView: View {
     @State private var coinNotice: String?
     /// 红包/转账 sheet 内的行内错误(旧实现只写 coinNotice → toast 被 sheet 遮住, 用户点发送毫无反馈)
     @State private var sheetError: String?
+    /// 草稿(按房间持久化到 UserDefaults, 切走再回来不丢)
+    @State private var draftLoaded = false
+    /// 消息级阅后即焚 TTL(秒; 0 = 不过期)
+    @State private var ttlSec = 0
+    /// 群成员(用于 @提及选择)
+    @State private var groupMembers: [ChatAPI.MemberInfo] = []
+    /// 本条消息 @ 的成员 userId
+    @State private var mentionIds: [Int] = []
+    /// 群公告编辑弹窗
+    @State private var showAnnounceEditor = false
+    @State private var announceDraft = ""
+    /// 是否已拉黑对方(私聊)
+    @State private var isBlockedPeer = false
+    /// 举报理由输入
+    @State private var showReportSheet = false
+    @State private var reportReason = ""
     
     private let recorder = VoiceRecorder()
     private let audioPlayer = AVAudioPlayerCache()
@@ -182,6 +198,16 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 40)
                 }
             } else {
+                // 群公告横幅(仅群聊且已发布)
+                if let ann = viewModel.decryptedAnnouncement(), !ann.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "megaphone.fill").font(.caption2).foregroundStyle(.orange)
+                        Text(ann).font(.caption).lineLimit(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.12))
+                }
                 ScrollViewReader { proxy in
                     ScrollView {
                         messageListView
@@ -285,6 +311,40 @@ struct ChatView: View {
                 // 文本输入(输入时发 typing 帧,对方显示"正在输入")
                 TextField("加密消息", text: $inputText, axis: .vertical).lineLimit(1...5).focused($inputFocused).lmhChatInputBubble()
                     .onChange(of: inputText) { _ in viewModel.notifyTyping() }
+
+                // @提及(群聊)
+                if roomType == "group", !groupMembers.isEmpty {
+                    Menu {
+                        ForEach(groupMembers, id: \.userId) { m in
+                            Button("@\(m.displayName)") {
+                                if !mentionIds.contains(m.userId) { mentionIds.append(m.userId) }
+                                if !inputText.contains("@\(m.displayName)") {
+                                    inputText += (inputText.isEmpty || inputText.hasSuffix(" ") ? "" : " ") + "@\(m.displayName) "
+                                }
+                            }
+                        }
+                        if !mentionIds.isEmpty {
+                            Button(role: .destructive) { mentionIds = [] } label: { Label("清除 @", systemImage: "xmark") }
+                        }
+                    } label: {
+                        Image(systemName: "at").font(.system(size: 18))
+                            .foregroundStyle(mentionIds.isEmpty ? Color.secondary : Color.accentColor)
+                    }
+                    .frame(width: 28, height: 38)
+                }
+
+                // 阅后即焚: 单条消息 TTL
+                Menu {
+                    Button("不过期") { ttlSec = 0 }
+                    Button("10 秒后销毁") { ttlSec = 10 }
+                    Button("1 分钟后销毁") { ttlSec = 60 }
+                    Button("1 小时后销毁") { ttlSec = 3600 }
+                    Button("1 天后销毁") { ttlSec = 86400 }
+                } label: {
+                    Image(systemName: "timer").font(.system(size: 18))
+                        .foregroundStyle(ttlSec > 0 ? Color.accentColor : Color.secondary)
+                }
+                .frame(width: 28, height: 38)
                 
                 // 发送/录音按钮
                 if isRecording {
@@ -309,12 +369,15 @@ struct ChatView: View {
                             let text = inputText; inputText = ""
                             let qid = quoteMsg?.id
                             if let qm = quoteMsg { viewModel.markQuoteRef(qm, qm.text) }
+                            let mentionsToSend = mentionIds
+                            let ttlToSend = ttlSec
                             Task {
                                 // 发送失败(inputText 未被新内容占用时)把原文回填, 避免长文本丢失
-                                let ok = await viewModel.send(text, quoteMsgId: qid)
+                                let ok = await viewModel.send(text, quoteMsgId: qid, mentions: mentionsToSend, ttlSec: ttlToSend)
                                 if !ok && inputText.isEmpty { inputText = text }
                             }
                             quoteMsg = nil
+                            mentionIds = []
                         } else {
                             startRecording()
                         }
@@ -340,6 +403,14 @@ struct ChatView: View {
                 ToolbarItem(placement: .principal) { Text(roomLabel).font(.headline).lineLimit(1) }
                 ToolbarItem(placement: .primaryAction) { Button { showMemberManage = true } label: { Image(systemName: "person.2") } }
                 ToolbarItem(placement: .primaryAction) { Button { showSearch.toggle() } label: { Image(systemName: "magnifyingglass").foregroundColor(showSearch ? Color.accentColor : Color.secondary) } }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            announceDraft = viewModel.decryptedAnnouncement() ?? ""
+                            showAnnounceEditor = true
+                        } label: { Label("群公告", systemImage: "megaphone") }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
             } else {
                 // 私聊/非群聊: 顶部标题显示对方昵称(而不是固定的「加密聊天」)
                 ToolbarItem(placement: .principal) {
@@ -347,6 +418,16 @@ struct ChatView: View {
                         .font(.headline).lineLimit(1)
                 }
                 ToolbarItem(placement: .primaryAction) { Button { showSearch.toggle()} label: { Image(systemName: "magnifyingglass").foregroundColor(showSearch ? Color.accentColor : Color.secondary) } }
+                if let pid = peerUserId {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Button {
+                                Task { await toggleBlockPeer(pid) }
+                            } label: { Label(isBlockedPeer ? "取消拉黑" : "拉黑", systemImage: isBlockedPeer ? "person.crop.circle.badge.checkmark" : "hand.raised") }
+                            Button { reportReason = ""; showReportSheet = true } label: { Label("举报", systemImage: "exclamationmark.bubble") }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                    }
+                }
             }
         }
         .sheet(isPresented: $showMemberManage) {
@@ -383,7 +464,34 @@ struct ChatView: View {
                 }
                 // 清除本房间通知角标
                 NotificationManager.shared.clearBadge()
+                // 草稿恢复(切走再回来不丢)
+                if !draftLoaded {
+                    if let d = UserDefaults.standard.string(forKey: "lmh.draft.\(session.roomId)"), !d.isEmpty {
+                        inputText = d
+                    }
+                    draftLoaded = true
+                }
+                // 群成员(用于 @提及选择)
+                if roomType == "group", let mr = try? await ChatAPI.getMembers(session.roomId, token: session.token) {
+                    groupMembers = mr.members.filter { $0.userId != AppState.shared.userId }
+                }
+                // 私聊: 是否已拉黑对方
+                if let pid = peerUserId, let bl = try? await FriendsAPI.blocks(token: session.token) {
+                    isBlockedPeer = bl.blocks.contains { $0.id == pid }
+                }
             } catch { /* 静默 */ }
+        }
+        .onChange(of: inputText) { _, newValue in
+            let key = "lmh.draft.\(session.roomId)"
+            if newValue.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+            else { UserDefaults.standard.set(newValue, forKey: key) }
+        }
+        .task {
+            // 阅后即焚: 每秒清理本地已过期消息
+            while !Task.isCancelled {
+                viewModel.purgeExpired()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
         .alert("错误", isPresented: .constant(errorMessage != nil)) {
             Button("确定") { errorMessage = nil }
@@ -400,6 +508,57 @@ struct ChatView: View {
         .sheet(isPresented: $showStarredSheet) { starredSheet }
         .sheet(isPresented: $showRedpackSheet) { redpackSheet }
         .sheet(isPresented: $showTransferSheet) { transferSheet }
+        .sheet(isPresented: $showAnnounceEditor) {
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("群公告(仅群主可发布, 端到端加密)").font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $announceDraft)
+                        .frame(minHeight: 120)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+                    Spacer()
+                }
+                .padding()
+                .navigationTitle("编辑群公告")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { showAnnounceEditor = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("发布") {
+                            Task {
+                                if await viewModel.setAnnouncement(text: announceDraft) { showAnnounceEditor = false }
+                            }
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showReportSheet) {
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("举报该用户(管理员会收到)").font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $reportReason)
+                        .frame(minHeight: 100)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+                    Spacer()
+                }
+                .padding()
+                .navigationTitle("举报")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { showReportSheet = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("提交") {
+                            Task {
+                                await submitReport()
+                                showReportSheet = false
+                            }
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
         .toast(message: coinNotice ?? "", show: coinNotice != nil)
         .onChange(of: coinNotice) { _, notice in
             guard notice != nil else { return }
@@ -683,7 +842,9 @@ struct ChatView: View {
                 },
                 onRefreshCoin: msg.coin.map { card in
                     { Task { await viewModel.refreshCoinState(card) } }
-                }
+                },
+                onRecall: { Task { _ = await viewModel.recall(msg) } },
+                onReact: { emoji in Task { await viewModel.react(msg, emoji: emoji) } }
             )
             .id(msg.id)
             .task(id: msg.id) {
@@ -780,6 +941,35 @@ struct ChatView: View {
                     }
                 }
             }
+        }
+    }
+
+    /// 拉黑 / 取消拉黑(私聊对方)
+    private func toggleBlockPeer(_ uid: Int) async {
+        do {
+            if isBlockedPeer {
+                try await FriendsAPI.unblock(uid, token: session.token)
+                isBlockedPeer = false
+                coinNotice = "已取消拉黑"
+            } else {
+                try await FriendsAPI.block(uid, token: session.token)
+                isBlockedPeer = true
+                coinNotice = "已拉黑,对方无法再给你发消息"
+            }
+        } catch {
+            errorMessage = "操作失败:\(error.localizedDescription)"
+        }
+    }
+
+    /// 提交举报
+    private func submitReport() async {
+        guard let pid = peerUserId else { return }
+        let reason = reportReason.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await FriendsAPI.report(pid, reason: reason, token: session.token)
+            coinNotice = "举报已提交"
+        } catch {
+            errorMessage = "举报失败:\(error.localizedDescription)"
         }
     }
 
@@ -1244,6 +1434,10 @@ struct MessageBubbleView: View {
     var onClaimCoin: (() -> Void)? = nil
     /// 点卡片刷新终态(GET 单条接口)
     var onRefreshCoin: (() -> Void)? = nil
+    /// 撤回(仅自己 2 分钟内的消息)
+    var onRecall: (() -> Void)? = nil
+    /// 表情回应(同 emoji 再点 = 取消)
+    var onReact: ((String) -> Void)? = nil
 
     /// 该消息是否渲染附件媒体(图片/视频/文件)
     private var showsMedia: Bool {
@@ -1271,7 +1465,13 @@ struct MessageBubbleView: View {
             if msg.mine { Spacer(minLength: 60) }
             VStack(alignment: msg.mine ? .trailing : .leading, spacing: 3) {
                 if !msg.mine { Text(msg.label).font(.caption2).foregroundStyle(.secondary) }
-                if let card = msg.coin {
+                if msg.isRecalled {
+                    Text("消息已撤回")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                } else if let card = msg.coin {
                     CoinCardView(card: card, state: coinState, mine: msg.mine,
                                  onClaim: { onClaimCoin?() },
                                  onRefresh: { onRefreshCoin?() })
@@ -1303,18 +1503,49 @@ struct MessageBubbleView: View {
                             .foregroundStyle(msg.isRead ? Color.accentColor : Color.secondary)
                     }
                 }
+                if !msg.reactions.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(msg.reactions, id: \.emoji) { r in
+                            Button {
+                                onReact?(r.emoji)
+                            } label: {
+                                Text("\(r.emoji) \(r.count)")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.15), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
             .contextMenu {
-                if msg.text.count > 0 { Button { onCopy() } label: { Label("复制", systemImage: "doc.on.doc") } }
-                if msg.att?.mime.hasPrefix("image/") == true, let save = onSaveImage {
-                    Button { save() } label: { Label("保存到相册", systemImage: "square.and.arrow.down.on.square") }
+                if msg.isRecalled {
+                    // 已撤回: 不给复制/引用/转发
+                } else {
+                    if msg.text.count > 0 { Button { onCopy() } label: { Label("复制", systemImage: "doc.on.doc") } }
+                    if msg.att?.mime.hasPrefix("image/") == true, let save = onSaveImage {
+                        Button { save() } label: { Label("保存到相册", systemImage: "square.and.arrow.down.on.square") }
+                    }
+                    // 引用此消息 (仅非附件消息)
+                    if msg.kind == "msg" {
+                        Button { onQuote?(msg) } label: { Label("引用", systemImage: "quote.bubble") }
+                    }
+                    // 表情回应
+                    if let onReact {
+                        Menu {
+                            ForEach(["👍", "❤️", "😂", "😮", "😢", "🎉"], id: \.self) { e in
+                                Button(e) { onReact(e) }
+                            }
+                        } label: { Label("表情回应", systemImage: "face.smiling") }
+                    }
+                    Button { onStar() } label: { Label(isStarred ? "取消收藏" : "收藏", systemImage: isStarred ? "star.fill" : "star") }
+                    if let onForward = onForward { Button { onForward() } label: { Label("转发", systemImage: "arrowshape.turn.up.right") } }
+                    if msg.mine, !msg.isRecalled, let onRecall,
+                       Int64(Date().timeIntervalSince1970 * 1000) - msg.ts <= 120_000 {
+                        Button { onRecall() } label: { Label("撤回", systemImage: "arrow.uturn.backward") }
+                    }
                 }
-                // 引用此消息 (仅非附件消息)
-                if msg.kind == "msg" {
-                    Button { onQuote?(msg) } label: { Label("引用", systemImage: "quote.bubble") }
-                }
-                Button { onStar() } label: { Label(isStarred ? "取消收藏" : "收藏", systemImage: isStarred ? "star.fill" : "star") }
-                if let onForward = onForward { Button { onForward() } label: { Label("转发", systemImage: "arrowshape.turn.up.right") } }
                 if msg.mine {
                     if let onDelete = onDelete { Button(role: .destructive) { onDelete() } label: { Label("删除", systemImage: "trash") } }
                 }

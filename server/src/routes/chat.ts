@@ -6,6 +6,7 @@ import { rateLimit, clientIp } from '../ratelimit.js';
 import { authRequired } from '../middleware.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
+import { notifyUserCoins } from '../ws.js';
 
 /**
  * 账号聊天:
@@ -20,6 +21,7 @@ chatRouter.use(authRequired);
 interface MsgRow {
   id: string; room_id: string; kind: string; seq: number; sender_user_id: number | null;
   sender_anon: string | null; cipher_path: string; iv: string; aad: string; meta_enc: string | null; ts: number;
+  recalled?: number; recalled_at?: number | null; expires_at?: number | null;
 }
 
 /** 读单条密文容错: 任意一条 .enc 文件缺失(磁盘故障/误删)不应让整页历史 500。
@@ -38,8 +40,8 @@ function isMember(roomId: string, userId: number): boolean {
 }
 
 function roomMeta(roomId: string, userId: number) {
-  const room = db.prepare('SELECT id, type, name_enc, created_at, archived FROM rooms WHERE id=?').get(roomId) as
-    | { id: string; type: string; name_enc: string | null; created_at: number; archived: number } | undefined;
+  const room = db.prepare('SELECT id, type, name_enc, created_at, archived, announcement_enc, announcement_at FROM rooms WHERE id=?').get(roomId) as
+    | { id: string; type: string; name_enc: string | null; created_at: number; archived: number; announcement_enc: string | null; announcement_at: number | null } | undefined;
   if (!room || room.archived) return null;
   if (!isMember(roomId, userId)) return null;
   const memberIds = (db.prepare('SELECT user_id FROM room_members WHERE room_id=?').all(roomId) as { user_id: number }[]).map((m) => m.user_id);
@@ -48,6 +50,7 @@ function roomMeta(roomId: string, userId: number) {
   return {
     id: room.id, type: room.type, nameEnc: room.name_enc, createdAt: room.created_at,
     memberIds, unread: Math.max(0, lastSeq - read), lastSeq,
+    announcementEnc: room.announcement_enc, announcementAt: room.announcement_at,
   };
 }
 
@@ -226,7 +229,17 @@ chatRouter.post('/rooms/:id/messages', (req, res) => {
 
   const roomId = String(req.params.id);
   if (!isMember(roomId, req.user!.id)) return res.status(404).json({ error: 'not_found' });
-  const { iv, cipher, kind, meta, seq: clientSeq, ts: clientTs } = req.body || {};
+  // 拉黑拦截: 私聊里对方拉黑了我 → 我不能给他发消息(群聊不拦截)
+  {
+    const rt = db.prepare('SELECT type FROM rooms WHERE id=?').get(roomId) as { type: string } | undefined;
+    if (rt?.type === 'dm') {
+      const peer = db.prepare('SELECT user_id FROM room_members WHERE room_id=? AND user_id<>?').get(roomId, req.user!.id) as { user_id: number } | undefined;
+      if (peer && db.prepare('SELECT 1 FROM user_blocks WHERE blocker_id=? AND blocked_id=?').get(peer.user_id, req.user!.id)) {
+        return res.status(403).json({ error: 'blocked_by_user' });
+      }
+    }
+  }
+  const { iv, cipher, kind, meta, seq: clientSeq, ts: clientTs, mentions, ttlSec } = req.body || {};
   if (typeof iv !== 'string' || iv.length > 64) return res.status(400).json({ error: 'bad_iv' });
   if (typeof cipher !== 'string' || cipher.length < 8 || cipher.length > config.maxBodyBytes) {
     return res.status(400).json({ error: 'bad_cipher' });
@@ -247,13 +260,31 @@ chatRouter.post('/rooms/:id/messages', (req, res) => {
   const aad = `${roomId}:${seq}:${now}`;
   const rel = store.saveMessageCipher(roomId, seq, Buffer.from(cipher, 'utf8'));
   const id = newId('m_');
-  db.prepare('INSERT INTO messages (id, room_id, kind, seq, sender_user_id, cipher_path, iv, aad, meta_enc, ts) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(id, roomId, k, seq, req.user!.id, rel, iv, aad, metaEnc, now);
+  // 消息级阅后即焚: ttlSec 秒后过期(仅元数据, 不碰密文); 0/缺省 = 不过期
+  let expiresAt: number | null = null;
+  const ttl = Number(ttlSec);
+  if (Number.isFinite(ttl) && ttl > 0) {
+    expiresAt = now + Math.min(Math.max(Math.floor(ttl), 5), 7 * 24 * 3600) * 1000;
+  }
+  db.prepare('INSERT INTO messages (id, room_id, kind, seq, sender_user_id, cipher_path, iv, aad, meta_enc, ts, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(id, roomId, k, seq, req.user!.id, rel, iv, aad, metaEnc, now, expiresAt);
+
+  // @提及: 只存"被@的 userId"(文本仍端到端加密), 并定向推给被@的人
+  if (Array.isArray(mentions) && mentions.length) {
+    const ids = [...new Set(mentions.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n !== req.user!.id))].slice(0, 20);
+    const memStmt = db.prepare('SELECT 1 FROM room_members WHERE room_id=? AND user_id=?');
+    const menStmt = db.prepare('INSERT OR IGNORE INTO message_mentions (msg_id, room_id, user_id, ts) VALUES (?,?,?,?)');
+    for (const uid of ids) {
+      if (!memStmt.get(roomId, uid)) continue;
+      menStmt.run(id, roomId, uid, now);
+      notifyUserCoins(uid, { type: 'mention', roomId, msgId: id, seq, from: req.user!.id, ts: now });
+    }
+  }
 
   broadcast(roomId, {
     type: 'msg', roomId, seq, id, senderId: req.user!.id, ts: now, kind: k,
   });
-  res.json({ ok: true, seq, id, ts: now });
+  res.json({ ok: true, seq, id, ts: now, expiresAt });
 });
 
 /** 拉取历史密文(分页) */
@@ -274,12 +305,95 @@ chatRouter.get('/rooms/:id/messages', (req, res) => {
   } else {
     rows = db.prepare('SELECT * FROM messages WHERE room_id=? AND seq>? ORDER BY seq ASC LIMIT ?').all(roomId, after, limit) as MsgRow[];
   }
-  const out = rows.map((m) => ({
-    id: m.id, seq: m.seq, senderId: m.sender_user_id, ts: m.ts, iv: m.iv, aad: m.aad,
-    kind: m.kind, meta: m.meta_enc,
-    cipher: readCipherSafe(m.cipher_path),
-  }));
+  const out = rows.map((m) => {
+    const recalled = !!m.recalled;
+    // 撤回的消息不再回传密文(服务端已删文件); 过期消息同样不返回内容
+    const expired = !!m.expires_at && m.expires_at < Date.now();
+    const base = {
+      id: m.id, seq: m.seq, senderId: m.sender_user_id, ts: m.ts, iv: m.iv, aad: m.aad,
+      kind: m.kind, meta: m.meta_enc,
+      recalled, expiresAt: m.expires_at ?? null,
+      cipher: recalled || expired ? '' : readCipherSafe(m.cipher_path),
+    };
+    return base;
+  });
+  // 表情回应汇总: 只查本页涉及的消息
+  const rpl = db.prepare('SELECT msg_id, emoji, user_id FROM message_reactions WHERE msg_id IN (SELECT value FROM json_each(?))');
+  const rmap = new Map<string, { emoji: string; count: number; userIds: number[] }[]>();
+  try {
+    const ids = out.map((m) => m.id);
+    for (const r of rpl.all(JSON.stringify(ids)) as { msg_id: string; emoji: string; user_id: number }[]) {
+      const arr = rmap.get(r.msg_id) || [];
+      let e = arr.find((x) => x.emoji === r.emoji);
+      if (!e) { e = { emoji: r.emoji, count: 0, userIds: [] }; arr.push(e); }
+      e.count++; e.userIds.push(r.user_id);
+      rmap.set(r.msg_id, arr);
+    }
+  } catch (e) { logger.error('reaction_agg_failed', { message: (e as Error).message }); }
+  for (const m of out as (typeof out[number] & { reactions?: unknown })[]) {
+    m.reactions = rmap.get(m.id) || [];
+  }
   res.json({ ok: true, messages: out, hasMore: rows.length === limit });
+});
+
+/** 撤回消息: 仅发送者本人, 2 分钟内。撤回后删密文文件, 只留 recall 标记 */
+chatRouter.post('/rooms/:id/messages/:msgId/recall', (req, res) => {
+  const roomId = String(req.params.id);
+  const msgId = String(req.params.msgId);
+  if (!isMember(roomId, req.user!.id)) return res.status(404).json({ error: 'not_found' });
+  const row = db.prepare('SELECT id, room_id, seq, sender_user_id, ts, recalled, cipher_path FROM messages WHERE id=? AND room_id=?')
+    .get(msgId, roomId) as { id: string; room_id: string; seq: number; sender_user_id: number | null; ts: number; recalled: number; cipher_path: string } | undefined;
+  if (!row) return res.status(404).json({ error: 'not_found' });
+  if (row.sender_user_id !== req.user!.id) return res.status(403).json({ error: 'not_sender' });
+  if (row.recalled) return res.json({ ok: true, already: true });
+  const RECALL_WINDOW_MS = 2 * 60 * 1000;
+  if (Date.now() - row.ts > RECALL_WINDOW_MS) return res.status(409).json({ error: 'recall_timeout' });
+  try { if (row.cipher_path) store.deleteCipher(row.cipher_path); } catch (e) { logger.error('recall_delete_cipher_failed', { path: row.cipher_path, message: (e as Error).message }); }
+  db.prepare('UPDATE messages SET recalled=1, recalled_at=?, cipher_path=? WHERE id=?').run(Date.now(), '', msgId);
+  broadcast(roomId, { type: 'recall', roomId, msgId, seq: row.seq });
+  res.json({ ok: true });
+});
+
+/** 表情回应: 一人一条消息一个 emoji, 同 emoji 再点 = 取消, 换 emoji = 覆盖 */
+chatRouter.post('/rooms/:id/messages/:msgId/reaction', (req, res) => {
+  const roomId = String(req.params.id);
+  const msgId = String(req.params.msgId);
+  if (!isMember(roomId, req.user!.id)) return res.status(404).json({ error: 'not_found' });
+  const rl = rateLimit(`react:${req.user!.id}`, 120, 60_000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec });
+  const row = db.prepare('SELECT 1 FROM messages WHERE id=? AND room_id=?').get(msgId, roomId);
+  if (!row) return res.status(404).json({ error: 'not_found' });
+  const emoji = String(req.body?.emoji || '').slice(0, 16);
+  if (!emoji) return res.status(400).json({ error: 'bad_emoji' });
+  const cur = db.prepare('SELECT emoji FROM message_reactions WHERE msg_id=? AND user_id=?').get(msgId, req.user!.id) as { emoji: string } | undefined;
+  let action: 'added' | 'removed' | 'changed';
+  if (cur && cur.emoji === emoji) {
+    db.prepare('DELETE FROM message_reactions WHERE msg_id=? AND user_id=?').run(msgId, req.user!.id);
+    action = 'removed';
+  } else if (cur) {
+    db.prepare('UPDATE message_reactions SET emoji=?, created_at=? WHERE msg_id=? AND user_id=?').run(emoji, Date.now(), msgId, req.user!.id);
+    action = 'changed';
+  } else {
+    db.prepare('INSERT INTO message_reactions (msg_id, user_id, emoji, created_at) VALUES (?,?,?,?)').run(msgId, req.user!.id, emoji, Date.now());
+    action = 'added';
+  }
+  broadcast(roomId, { type: 'reaction', roomId, msgId, userId: req.user!.id, emoji, action });
+  res.json({ ok: true, action });
+});
+
+/** 群公告: 仅群主可写(加密文本, 服务端不解析) */
+chatRouter.post('/rooms/:id/announcement', (req, res) => {
+  const roomId = String(req.params.id);
+  if (!isMember(roomId, req.user!.id)) return res.status(404).json({ error: 'not_found' });
+  const room = db.prepare('SELECT created_by, type FROM rooms WHERE id=?').get(roomId) as { created_by: number | null; type: string } | undefined;
+  if (!room) return res.status(404).json({ error: 'not_found' });
+  if (room.created_by !== req.user!.id) return res.status(403).json({ error: 'not_creator' });
+  const ann = req.body?.announcementEnc;
+  if (typeof ann !== 'string' || ann.length > 2048) return res.status(400).json({ error: 'bad_announcement' });
+  const now = Date.now();
+  db.prepare('UPDATE rooms SET announcement_enc=?, announcement_at=? WHERE id=?').run(ann, now, roomId);
+  broadcast(roomId, { type: 'announcement', roomId, announcementEnc: ann, announcementAt: now });
+  res.json({ ok: true });
 });
 
 /** 已读回执(元数据) */

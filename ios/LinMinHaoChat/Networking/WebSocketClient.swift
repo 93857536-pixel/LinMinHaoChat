@@ -63,11 +63,21 @@ struct WsFrame: Decodable {
     let amount: Int?
     /// coin_redpack_claim:最后抢到的人
     let lastClaimerId: Int?
+    /// recall / reaction / mention 帧:消息 ID
+    let msgId: String?
+    /// reaction 帧:emoji
+    let emoji: String?
+    /// reaction 帧:added | removed | changed
+    let action: String?
+    /// announcement 帧:加密公告文本
+    let announcementEnc: String?
+    let announcementAt: Int64?
 
     private enum CodingKeys: String, CodingKey {
         case type, roomId, seq, id, senderId, anonId, ts, kind, onlineIps, online, serverTime, t, error
         case userId, lastSeq, plainText
         case transfer, rp, rpId, remainCount, status, amount, lastClaimerId
+        case msgId, emoji, action, announcementEnc, announcementAt
     }
 
     /// online 可能是 [number] 或 [string],统一转成 [String]
@@ -96,6 +106,11 @@ struct WsFrame: Decodable {
         status = try c.decodeIfPresent(String.self, forKey: .status)
         amount = try c.decodeIfPresent(Int.self, forKey: .amount)
         lastClaimerId = try c.decodeIfPresent(Int.self, forKey: .lastClaimerId)
+        msgId = try c.decodeIfPresent(String.self, forKey: .msgId)
+        emoji = try c.decodeIfPresent(String.self, forKey: .emoji)
+        action = try c.decodeIfPresent(String.self, forKey: .action)
+        announcementEnc = try c.decodeIfPresent(String.self, forKey: .announcementEnc)
+        announcementAt = try c.decodeIfPresent(Int64.self, forKey: .announcementAt)
     }
 
     private static func decodeOnline(from c: KeyedDecodingContainer<CodingKeys>) -> [String]? {

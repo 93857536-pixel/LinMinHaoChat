@@ -46,6 +46,16 @@ struct ChatMsg: Decodable {
     let kind: String
     let meta: String?
     let cipher: String
+    var recalled: Bool? = nil
+    var expiresAt: Int64? = nil
+    var reactions: [ChatReaction]? = nil
+}
+
+/// 单条消息的表情回应汇总(服务端 message_reactions 聚合)
+struct ChatReaction: Decodable, Equatable {
+    let emoji: String
+    var count: Int
+    var userIds: [Int]
 }
 
 // MARK: - 房间元数据(账号聊天)
@@ -57,6 +67,8 @@ struct RoomMeta: Decodable, Identifiable {
     let memberIds: [Int]
     var unread: Int          // 可本地改写(左滑「标记已读」清未读徽章)
     let lastSeq: Int
+    var announcementEnc: String? = nil
+    var announcementAt: Int64? = nil
 }
 
 // MARK: - 解密后的展示消息
@@ -65,7 +77,7 @@ struct DecryptedMsg: Identifiable, Equatable {
     let seq: Int
     let label: String      // 发送者标签(访客NNN / 账号N / 我)
     let mine: Bool
-    let text: String
+    var text: String
     let ts: Int64
     let kind: String       // msg | attachment | coin
     var att: AttachmentInfo?
@@ -76,6 +88,12 @@ struct DecryptedMsg: Identifiable, Equatable {
     var quoteText: String? = nil
     /// 林币卡片(kind=coin 解密后的元数据;nil = 普通消息)
     var coin: CoinCardInfo? = nil
+    /// 已撤回(气泡显示"消息已撤回", 不再展示原文)
+    var isRecalled: Bool = false
+    /// 表情回应汇总
+    var reactions: [ChatReaction] = []
+    /// 消息级阅后即焚过期时间(ms, nil=不过期)
+    var expiresAt: Int64? = nil
 
     
     struct AttachmentInfo: Equatable {

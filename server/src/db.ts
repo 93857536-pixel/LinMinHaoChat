@@ -345,5 +345,59 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rpack_claim_uq ON coin_redpack_claims(rp_i
   }
   if (migrated > 0) console.log(`[db] migrated: ${migrated} legacy attachment placeholders → attachments table`);
   else console.log('[db] ensured: attachments(legacy backfill)');
+
+  // --- 2026-12-26 功能扩展迁移: 撤回 / 表情回应 / 群公告 / @提及 / 消息级 TTL / 拉黑 / 举报 ---
+  const msgCols = db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+  for (const def of ['recalled INTEGER NOT NULL DEFAULT 0', 'recalled_at INTEGER', 'expires_at INTEGER']) {
+    const col = def.split(' ')[0];
+    if (!msgCols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE messages ADD COLUMN ${def}`);
+      console.log(`[db] migrated: messages.${col}`);
+    }
+  }
+  const roomCols = db.prepare('PRAGMA table_info(rooms)').all() as { name: string }[];
+  for (const def of ['announcement_enc TEXT', 'announcement_at INTEGER']) {
+    const col = def.split(' ')[0];
+    if (!roomCols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE rooms ADD COLUMN ${def}`);
+      console.log(`[db] migrated: rooms.${col}`);
+    }
+  }
+  // 表情回应: 一人一条消息一个 emoji(换 emoji 即覆盖); 仅存 msg_id → emoji, 不碰密文
+  db.exec(`CREATE TABLE IF NOT EXISTS message_reactions (
+    msg_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    emoji TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, user_id)
+  )`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_reactions_msg ON message_reactions(msg_id)`);
+  // @提及: 服务端只存"谁被提到"(用户 ID), 文本仍端到端加密
+  db.exec(`CREATE TABLE IF NOT EXISTS message_mentions (
+    msg_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, user_id)
+  )`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_mentions_user ON message_mentions(user_id, ts)`);
+  // 拉黑: blocker 拉黑 blocked 后, 对方不能再给 blocker 发私聊消息
+  db.exec(`CREATE TABLE IF NOT EXISTS user_blocks (
+    blocker_id INTEGER NOT NULL,
+    blocked_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker_id, blocked_id)
+  )`);
+  // 举报: 管理员台查看
+  db.exec(`CREATE TABLE IF NOT EXISTS user_reports (
+    id TEXT PRIMARY KEY,
+    reporter_id INTEGER NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open'
+  )`);
+  console.log('[db] ensured: message_reactions / message_mentions / user_blocks / user_reports');
 }
 migrate();

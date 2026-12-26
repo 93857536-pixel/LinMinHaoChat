@@ -508,6 +508,7 @@ enum ChatAPI {
         let seq: Int
         let id: String
         let ts: Int64
+        var expiresAt: Int64? = nil
     }
 
     struct MarkReadResult: Decodable {
@@ -589,12 +590,29 @@ enum ChatAPI {
         try await APIClient.request("/chat/rooms/\(roomId)/members/\(userId)", method: "DELETE", token: token)
     }
 
-    /// 发送密文消息
-    static func send(_ roomId: String, iv: String, cipher: String, seq: Int, ts: Int64, kind: String, meta: String? = nil, token: String) async throws -> SendResult {
+    /// 发送密文消息(带 @提及用户 / 消息级阅后即焚 TTL)
+    static func send(_ roomId: String, iv: String, cipher: String, seq: Int, ts: Int64, kind: String, meta: String? = nil, mentions: [Int] = [], ttlSec: Int = 0, token: String) async throws -> SendResult {
         var body: [String: Any] = ["iv": iv, "cipher": cipher, "seq": seq, "ts": ts, "kind": kind]
         if let meta { body["meta"] = meta }
+        if !mentions.isEmpty { body["mentions"] = mentions }
+        if ttlSec > 0 { body["ttlSec"] = ttlSec }
         let result: SendResult = try await APIClient.request("/chat/rooms/\(roomId)/messages", body: body, token: token)
         return result
+    }
+
+    /// 撤回消息(仅发送者本人, 2 分钟内)
+    static func recall(_ roomId: String, msgId: String, token: String) async throws -> Empty {
+        try await APIClient.request("/chat/rooms/\(roomId)/messages/\(msgId)/recall", method: "POST", token: token)
+    }
+
+    /// 表情回应(同 emoji 再点 = 取消)
+    static func react(_ roomId: String, msgId: String, emoji: String, token: String) async throws -> Empty {
+        try await APIClient.request("/chat/rooms/\(roomId)/messages/\(msgId)/reaction", body: ["emoji": emoji], token: token)
+    }
+
+    /// 设置群公告(仅群主, 已加密文本)
+    static func setAnnouncement(_ roomId: String, announcementEnc: String, token: String) async throws -> Empty {
+        try await APIClient.request("/chat/rooms/\(roomId)/announcement", body: ["announcementEnc": announcementEnc], token: token)
     }
 
     /// 拉取历史密文(分页)
@@ -759,6 +777,34 @@ enum FriendsAPI {
     /// 移除好友(幂等)
     static func remove(_ userId: Int, token: String) async throws {
         let _: Empty = try await APIClient.request("/friends/\(userId)", method: "DELETE", token: token)
+    }
+
+    /// 我的黑名单
+    struct BlockItem: Decodable, Identifiable {
+        let id: Int
+        let handle: String?
+        let nickname: String?
+        let avatarUpdatedAt: Int64?
+    }
+    struct BlocksResult: Decodable { let ok: Bool; let blocks: [BlockItem] }
+    static func blocks(token: String) async throws -> BlocksResult {
+        try await APIClient.request("/friends/blocks", token: token)
+    }
+
+    /// 拉黑(幂等)
+    static func block(_ userId: Int, token: String) async throws {
+        let _: Empty = try await APIClient.request("/friends/blocks/\(userId)", method: "POST", token: token)
+    }
+
+    /// 取消拉黑(幂等)
+    static func unblock(_ userId: Int, token: String) async throws {
+        let _: Empty = try await APIClient.request("/friends/blocks/\(userId)", method: "DELETE", token: token)
+    }
+
+    /// 举报用户
+    static func report(_ userId: Int, reason: String, token: String) async throws {
+        let body: [String: Any] = ["userId": userId, "reason": reason]
+        let _: Empty = try await APIClient.request("/friends/report", method: "POST", body: body, token: token)
     }
 }
 
